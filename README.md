@@ -12,25 +12,16 @@
 
 ## 通道：云端怎么够到手机
 
-核心问题只有一个：Muse 在云端，手机在你家局域网和 NAT 后面，云端连不上。USB、无线调试只是「电脑↔手机」那一段，解决不了云端到你家的路。先通通道，再谈 adb。
+Muse 在云端，手机在局域网和 NAT 后面，先通通道再谈 adb。下面几条任选，通了技能包就按「通道已通」往下走。底线：不要把裸 adb 暴露到公网。
 
-**作者自己怎么解决的（已实测，只限 root 用户）：** 手机有 root，装了 TailMate（KernelSU 模块，Native TUN，不占安卓的 VPN 槽位）让手机进 tailnet，再用 VD-dropbear 在手机上开 SSH。云端经 tailnet 到手机，转发 adb，拉起守护进程。你的手机有 root、能装 KernelSU 模块，就可以照同款方法做；没 root 走下面的电脑中继。
+- **root 同款（已实测）**：手机 root 装 TailMate（Native TUN，不占 VPN 槽位）进 tailnet，VD-dropbear 开 SSH，云端转发 adb。适合有 root、能装 KernelSU 模块的人。
+- **常开电脑中继（推荐，没 root）**：电脑装 Tailscale、开 SSH、装 adb，手机 USB 或无线调试连电脑；Muse 内置 Tailscale 出批准链接，你用自己账号批准名为 `muse` 的设备，之后 Muse SSH 到电脑跑 `tools/phone.sh`。`phone.sh` 已真机验证；无线调试配对、USB 直连、其他机型未验证。Windows 中继同理（OpenSSH 服务器 + platform-tools，`phone.sh` 在 WSL/Git Bash 跑），未实测。
+- **手机装 Tailscale 直连**：国内不成立，代理 VPN 已占唯一 VPN 槽位；不用代理 VPN 的可试，未实测。
+- **Cloudflare Tunnel 出站（还没做）**：手机跑 cloudflared 出站，Muse 经 CF 访问，不占 VPN 槽位、不要 root。需三层齐：通道、执行端点（过渡 Termux sshd，产品形态内置命令桥）、无线调试配对拿 shell 身份；只转发命令口加 Access 鉴权，命名隧道要 CF 域名。
+- **自有公网服务器中继（理论可行，未实测）**：手机出站连服务器保长连接，Muse 经自定义连接器连服务器转发；不用 Tailscale、不占 VPN 槽位、不要 root，执行端靠无线调试配对。保活、重连、鉴权自己做，只转发命令口。
+- **公网 IP 直连（能通，代价在安全）**：有公网 IP 云端可直连；家宽 IP 多动态，IPv6 要两边通，命令口暴露公网必须做 token 鉴权和加密。
 
-**没 root 推荐：常开电脑中继。** 家里一台常开电脑装 Tailscale、开 SSH、装 adb；手机用 USB 或无线调试连这台电脑；Muse 运行它内置的 Tailscale 客户端加入你的 tailnet——Muse 那边运行后会给出一个批准链接发给你，你打开链接、用自己的 Tailscale 账号批准这台名为 `muse` 的设备，批准完告诉 Muse，它再确认连接。之后 Muse 经 tailnet SSH 到你的电脑，在电脑上跑 `tools/phone.sh`。这一形态和作者长期实测的 tailnet 转发接近，通用版 `phone.sh` 已在作者手机上真机验证；但无线调试配对全流程、USB 直连、其他机型还没验证，陌生用户照技能包引导走通全程也还没实测。
-
-Windows 电脑也能当中继（未实测）：装 Tailscale 并登录同一 tailnet；设置里启用 OpenSSH 服务器；装 Android platform-tools 拿到 adb 并加进 PATH；`tools/phone.sh` 是 shell 脚本，在 WSL 或 Git Bash 里跑。Muse 经 SSH 连进来后同样在 WSL/Git Bash 里执行它。上面这套 Windows 做法没有在真机上走通验证，卡在哪一步以实际为准，技能包里有分支处理。
-
-**手机装 Tailscale 直连：国内用户不成立。** 安卓 VPN 槽位只有一个，用 Muse 要开的代理 VPN 已经占了，Tailscale App 进不来。不用代理 VPN 的用户理论上可以试，但 adbd 是否在 VPN 接口监听未实测。
-
-**没有电脑的路线还没做。** 方向是手机跑 cloudflared 出站连 Cloudflare Tunnel，Muse 经 CF 访问：不占 VPN 槽位、不要 root。但光有隧道不够，要三层齐：①通道（CF Tunnel）；②执行端点，手机上要有东西接请求执行命令（过渡可用 Termux 的 sshd，产品形态要挞控内置命令桥）；③shell 身份，守护进程要以 shell 身份运行才有操控权限，没 root 靠无线调试配对拿。隧道只能转发守护进程命令口并加 Access 鉴权，不能转发裸 adb，adb 等于整机控制权。命名隧道还要一个托管在 CF 的域名。这条路线没有实现，没有常开电脑、手机也没 root 的话目前用不了。
-
-**自有公网服务器中继（理论可行，未实测）：** 有一台带公网 IP 的服务器（比如云服务器），可以在上面搭转发服务：手机主动出站连服务器、保持长连接，云端 Muse 经自定义连接器连服务器，服务器在中间转发。两边都向外拨号，手机和云电脑都不用开 Tailscale，不占 VPN 槽位，也不需要 root 通道；手机侧执行端靠无线调试配对拿 shell 身份。这条路线还没实现和实测，保活、断线重连、鉴权都要自己做，转发同样只能到守护进程命令口，不能裸转发 adb。
-
-**公网 IP 直连（能通，代价在安全）：** 手机或家里网络有公网 IP，云端可以直接连，不用中继。但家宽公网 IP 多数是动态的、可能被运营商收回，IPv6 公网地址常见却要两边都通；直连等于把命令口暴露在公网上，token 鉴权和加密必须做好，扫到端口的人就能试。
-
-你也可以自行解决通道：任何能让云端 Muse 安全够到一台可跑 adb 的机器的方法都行，技能包按「通道已通」往下走。底线一条：不要把裸 adb 暴露到公网。
-
-本地智能体（在你电脑上跑的那种）没有通道问题，USB/无线调试直连就行，但挞控没在本地智能体上测过，不保证。
+自行解决也行：任何能让云端 Muse 安全够到一台可跑 adb 的机器的方法都可以。本地智能体没通道问题，USB/无线调试直连，但挞控没测过，不保证。
 
 ## 优化亮点
 
