@@ -12,7 +12,7 @@
 
 ## 通道：云端怎么够到手机
 
-Muse 在云端，手机在局域网和 NAT 后面，先通通道再谈 adb。本节只提供思路清单，不做分步操作说明，具体实现自己摸索或让自己的 Muse 研究；标「已实测」的是作者实测过的，其余是思路。几条思路平级，不分先后。底线：不要把裸 adb 暴露到公网。
+Muse 在云端，手机在局域网和 NAT 后面，云端够不着手机，先得通一条通道。下面是几种通道思路，标注了我们实测过的；没标的还没验证，需要自己摸索。有一条底线：不要把裸 adb 暴露到公网。
 
 - **root 同款（已实测）**：手机 root 装 TailMate（Native TUN，不占 VPN 槽位）进 tailnet，VD-dropbear 开 SSH，云端转发 adb。适合有 root、能装 KernelSU 模块的人。
 - **常开电脑中继（没 root）**：电脑装 Tailscale、开 SSH、装 adb，手机 USB 或无线调试连电脑；Muse 内置 Tailscale 出批准链接，你用自己账号批准名为 `muse` 的设备，之后 Muse SSH 到电脑跑 `tools/phone.sh`。`phone.sh` 已真机验证；无线调试配对、USB 直连、其他机型未验证。Windows 中继同理（OpenSSH 服务器 + platform-tools，`phone.sh` 在 WSL/Git Bash 跑），未实测。
