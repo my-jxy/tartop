@@ -43,7 +43,14 @@ public class IslandService extends Service {
     private static final String PREFS = "island_state";
     private static final String KEY_GLOW = "glow_enabled";
     private static final int NOTIF_ID = 9202;
+    // 双通知(2026-12-11 小柠檬定版,真机实证):9202=promoted 芯片通知
+    // (低重要性渠道,只承载小岛,通知页进静默区不单独展开深色卡),
+    // 9203=标准通知玻璃大卡。单通知 promoted 时大卡被系统按实况卡渲染
+    // 成深色不透明卡,删 miui.focus.* 也变不了玻璃(0.1.56 实证);
+    // 同组 summary 也会被 promoted 子卡带偏成深色,故双通知不分组。
+    private static final int NOTIF_ID_GLASS = 9203;
     private static final String CHANNEL = "island_op";
+    private static final String CHANNEL_CHIP = "island_chip";
     private static final String MODE_FILE = "mode.txt";
     private static final String MODE_VIRTUAL = "virtual";
     private static final String MODE_REAL = "real";
@@ -80,7 +87,7 @@ public class IslandService extends Service {
             shortSince = 0L;
             shortUntil = 0L;
             if (working && islandVisible) {
-                startForeground(NOTIF_ID, buildNotification(lastText));
+                postIsland();
             }
         }
     };
@@ -110,6 +117,8 @@ public class IslandService extends Service {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         nm.createNotificationChannel(
             new NotificationChannel(CHANNEL, "小兔挞操作提示", NotificationManager.IMPORTANCE_HIGH));
+        nm.createNotificationChannel(
+            new NotificationChannel(CHANNEL_CHIP, "小兔挞小岛", NotificationManager.IMPORTANCE_LOW));
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -122,6 +131,8 @@ public class IslandService extends Service {
             shortSince = 0L;
             glowEnabled = false;
             hideOverlays();
+            NotificationManager nmHide = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nmHide != null) nmHide.cancel(NOTIF_ID_GLASS);
             stopForeground(true);
             islandVisible = false;
             stopSelf();
@@ -190,7 +201,7 @@ public class IslandService extends Service {
             glowEnabled = intent.getBooleanExtra("glow", false);
             persistGlow();
         }
-        startForeground(NOTIF_ID, buildNotification(lastText));
+        postIsland();
         islandVisible = true;
         // 手动岛(自动联动已按用户指示撤销):SHOW 即亮,光圈只看 glow 开关
         if (glowEnabled) { showOrUpdate(lastText); } else { removeGlow(); }
@@ -248,7 +259,7 @@ public class IslandService extends Service {
 
     /** 岛上按钮改了状态后,岛正显示着才需要重发通知刷新按钮文案。 */
     private void refreshNotificationIfVisible() {
-        if (islandVisible) startForeground(NOTIF_ID, buildNotification(lastText));
+        if (islandVisible) postIsland();
     }
 
     private void showOrUpdate(String text) {
@@ -325,26 +336,30 @@ public class IslandService extends Service {
         }
     }
 
-    private Notification buildNotification(String text) {
+
+    /** 发双通知:标准玻璃大卡先发,promoted 芯片(前台服务通知)后发。 */
+    private void postIsland() {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm != null) nm.notify(NOTIF_ID_GLASS, buildGlassNotification(lastText));
+        startForeground(NOTIF_ID, buildChipNotification(lastText));
+    }
+
+    /** promoted 芯片通知:只承载小岛(ShortCriticalText 分时复用同旧),
+     *  低重要性渠道,通知页进静默区,不单独展开深色卡。 */
+    private Notification buildChipNotification(String text) {
         Intent open = new Intent(this, PreviewActivity.class);
         PendingIntent pi = PendingIntent.getActivity(this, 0, open,
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification.Builder b = new Notification.Builder(this, CHANNEL)
+        Notification.Builder b = new Notification.Builder(this, CHANNEL_CHIP)
             .setSmallIcon(islandPic())
             .setLargeIcon(islandPic())
             .setContentTitle("\uD83C\uDF65 " + text)
-            .setContentText(actionLine() + " · " + (MODE_REAL.equals(readMode()) ? "真屏接管中" : "后台模式"))
+            .setContentText(actionLine() + " \u00B7 " + (MODE_REAL.equals(readMode()) ? "真屏接管中" : "后台模式"))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setContentIntent(pi);
-
-        // Android 16 Live Updates: 只申请 promoted ongoing(岛资格),
-        // 不挂 ProgressStyle——挂上它大岛左侧会被系统画成进度圆环,顶掉 pic。
         if (Build.VERSION.SDK_INT >= 36) {
-            // ShortCriticalText 跟分时复用走:实证(第 11 节)小岛视觉对
-            // ticker/小岛 title 的就地更新不重渲,而语义更新(连带改了它)
-            // 立刻翻——短标顶替期把这里也换成短标,大岛标题仍用语义 text
             String st = smallIslandText();
             String sct = st.length() > 10 ? st.substring(0, 10) : st;
             b.setShortCriticalText(sct);
@@ -354,11 +369,29 @@ public class IslandService extends Service {
                     .invoke(b, true);
             } catch (Exception ignored) {}
         }
+        return b.build();
+    }
 
-        // 大岛走系统标准通知模板(2026-12-11 小柠檬定版):玻璃卡+挞子图标,
-        // 不再下发 HyperOS 焦点模板参数(miui.focus.*)——焦点模板的深色卡
-        // 不要了,玻璃效果正式化。小岛芯片由上方 Android 16 promoted
-        // ongoing + ShortCriticalText 承载,不受影响。
+    private Notification buildGlassNotification(String text) {
+        Intent open = new Intent(this, PreviewActivity.class);
+        PendingIntent pi = PendingIntent.getActivity(this, 0, open,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification.Builder b = new Notification.Builder(this, CHANNEL)
+            .setSmallIcon(islandPic())
+            .setLargeIcon(islandPic())
+            .setContentTitle("\uD83C\uDF65 " + text)
+            .setContentText(actionLine() + " · " + (MODE_REAL.equals(readMode()) ? "真屏接管中" : "后台模式"))
+            .setOngoing(true)
+            .setShowWhen(true)
+            .setStyle(new Notification.BigTextStyle()
+                .bigText(actionLine() + " \u00B7 " + (MODE_REAL.equals(readMode()) ? "真屏接管中" : "后台模式")))
+            .setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setContentIntent(pi);
+
+        // 玻璃大卡=标准通知(2026-12-11 双通知):不申请 promoted、不带
+        // ShortCriticalText、不下发 miui.focus.*,吃 HyperOS 通知页玻璃材质;
+        // 小岛芯片拆到 buildChipNotification 的 promoted 子通知上。
         // Island action buttons: toggle the floating preview window and the
         // virtual/real screen mode; both intents come back to this service.
         boolean floatOn = FloatWindowService.Companion.isEnabledPref(this);
