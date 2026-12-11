@@ -20,7 +20,8 @@
 #   phone.sh pulse <动作> [目标] [end]   主屏动作脉冲（主屏注入前后包住）
 #   phone.sh play <手机上音频路径>  语音播报（文件放 /data/local/tmp/）
 #   phone.sh close <id>             关虚拟屏
-#   phone.sh down [--disconnect]    收尾：关虚拟屏 → 停守护进程（自动收岛）
+#   phone.sh down [--disconnect]    收尾：关虚拟屏 → 停守护进程（自动收岛）→ mode 切回 virtual
+#                                   （root 写得进 mode.txt 就生效，普通 shell 写不进则忽略）
 # 环境变量：ADB_BIN 指定 adb 路径；TARTOP_SERIAL 指定设备序列号/地址
 # （不指定时：优先用上次 connect 记住的地址，否则自动识别唯一在线设备）。
 set -u
@@ -211,7 +212,9 @@ case "${1:-}" in
     need_serial
     mika closeall >/dev/null 2>&1
     mika stop >/dev/null 2>&1
-    # mode.txt 在应用私有目录，shell 一般写不进，通用版不靠写它收尾（见 docs/INTERFACE.md）
+    # mode 切回 virtual：mode.txt 在应用私有目录，有 root（adb root 或 su）写得进就生效；
+    # 普通 shell 写不进（SELinux）则忽略——它只影响岛文案，不靠它把关（见 docs/INTERFACE.md）
+    "$ADB" -s "$SER" shell 'printf virtual > /data/data/com.an.tartop/files/mode.txt 2>/dev/null || su -c "printf virtual > /data/data/com.an.tartop/files/mode.txt" 2>/dev/null' >/dev/null 2>&1 || true
     if [ "${2:-}" = "--disconnect" ]; then
       "$ADB" disconnect "$SER" >/dev/null 2>&1
       rm -f "$STATE_FILE"

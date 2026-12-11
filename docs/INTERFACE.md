@@ -128,8 +128,10 @@ mikaop ping    # {"ok":true,"pid":12345,"displays":[]}
 模式标记 `mode.txt`（内容 `virtual`/`real`，缺省 virtual）在挞控应用
 私有目录 `/data/data/com.an.tartop/files/`，由岛上的模式切换按钮读写，
 只影响岛的显示文案（后台模式/真屏接管中），不改变守护进程行为。
-应用私有目录 adbd shell 一般读不了也写不进（SELinux），所以通用版
-`phone.sh` 不读它、down 也不靠写它收尾；有 root 的环境才能直接读写。
+应用私有目录 adbd shell 一般读不了也写不进（SELinux），有 root 的
+环境（adb root 或 su）才能直接读写。通用版 `phone.sh` 不读它；down
+会尝试把它写回 virtual，root 写得进就生效，普通 shell 写不进则忽略，
+不靠它把关。
 默认虚拟屏靠的是流程约定（开虚拟屏干活、主屏只在用户明确要求时动），
 不是这个文件在把关。
 
