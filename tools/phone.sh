@@ -22,7 +22,7 @@
 #   phone.sh close <id>             关虚拟屏
 #   phone.sh down [--disconnect]    收尾：关虚拟屏 → 停守护进程（自动收岛）→ mode 切回 virtual
 #                                   （root 写得进 mode.txt 就生效，普通 shell 写不进则忽略）
-# 环境变量：ADB_BIN 指定 adb 路径；TARTOP_SERIAL 指定设备序列号/地址
+# 环境变量：ADB_BIN 指定 adb 路径；TARTOP_SERIAL（或 ANDROID_SERIAL）指定设备序列号/地址
 # （不指定时：优先用上次 connect 记住的地址，否则自动识别唯一在线设备）。
 set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -36,6 +36,7 @@ command -v "$ADB" >/dev/null 2>&1 || { echo "找不到 adb：装 Android platfor
 
 resolve_serial() {
   if [ -n "${TARTOP_SERIAL:-}" ]; then echo "$TARTOP_SERIAL"; return; fi
+  if [ -n "${ANDROID_SERIAL:-}" ]; then echo "$ANDROID_SERIAL"; return; fi
   if [ -f "$STATE_FILE" ]; then
     local saved; saved="$(cat "$STATE_FILE")"
     if "$ADB" -s "$saved" shell true >/dev/null 2>&1; then echo "$saved"; return; fi
@@ -49,7 +50,7 @@ resolve_serial() {
 
 SER="$(resolve_serial)"
 need_serial() {
-  [ -n "$SER" ] || { echo "没连上手机：USB 插线并允许调试，或先 phone.sh pair/connect 无线调试；多台设备时用 TARTOP_SERIAL 指定" >&2; exit 1; }
+  [ -n "$SER" ] || { echo "没连上手机：USB 插线并允许调试，或先 phone.sh pair/connect 无线调试；多台设备时用 TARTOP_SERIAL（或 ANDROID_SERIAL）指定" >&2; exit 1; }
 }
 
 mika() { # 经 adbd shell 调挞控客户端（守护进程必须走 shell 上下文）

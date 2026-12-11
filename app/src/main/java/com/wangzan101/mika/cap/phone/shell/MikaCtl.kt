@@ -1741,7 +1741,11 @@ object MikaCtl {
         run.stepNo = idx
         val typ = step.optString("type")
         val t = System.currentTimeMillis()
-        run.log("step $idx: $typ ${step.toString().take(160)}")
+        // 日志脱敏:type 步的 text 不进日志(配方文件本身明文,日志只记字数)
+        val shown = if (typ == "type" && step.has("text")) {
+            JSONObject(step.toString()).put("text", "<${step.optString("text").length}字,已脱敏>")
+        } else step
+        run.log("step $idx: $typ ${shown.toString().take(160)}")
         val short = recipeShortLabel(step)
         if (short != null) runCatching { islandPulseShort(short, final = false) }
         try {

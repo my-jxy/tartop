@@ -9,6 +9,7 @@
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -19,8 +20,8 @@ STATE_DIR = os.path.join(RECIPES_DIR, "state")
 LOG_DIR = os.path.join(RECIPES_DIR, "logs")
 FAIL_DIR = os.path.join(RECIPES_DIR, "failures")
 ADB = os.environ.get("ADB", "adb")
-PHONE_SH = os.environ.get("TARTOP_PHONE_SH", "")
-SERIAL = os.environ.get("ANDROID_SERIAL", "")
+PHONE_SH = os.environ.get("TARTOP_PHONE_SH") or os.path.join(BASE, "tools", "phone.sh")
+SERIAL = os.environ.get("TARTOP_SERIAL") or os.environ.get("ANDROID_SERIAL", "")
 CTL = "com.wangzan101.mika.shell.MikaCtlMain"
 EXIT_GATE = 42
 
@@ -111,8 +112,8 @@ def do_waitfor(display, texts, timeout_ms, why):
 def fetch_tree(display):
     """经 phone.sh tree(gzip 通道)取全量树 JSON 到 VM /tmp 并读回。"""
     t = time.time()
-    if not PHONE_SH:
-        raise MikaError("未设置 TARTOP_PHONE_SH:--local 模式读树需要自备 phone.sh 等价脚本(默认设备侧回放不需要)")
+    if not os.path.isfile(PHONE_SH):
+        raise MikaError(f"TARTOP_PHONE_SH 指向的脚本不存在({PHONE_SH}):--local 模式读树需要 phone.sh(默认设备侧回放不需要)")
     subprocess.run([PHONE_SH, "tree", str(display)], capture_output=True, text=True, timeout=60)
     dur = int((time.time() - t) * 1000)
     acct["calls"] += 1
@@ -209,16 +210,20 @@ class Runner:
         self.step_no = idx
         typ = step.get("type")
         t = time.time()
-        log(f"step {idx}: {typ} {json.dumps(step, ensure_ascii=False)[:160]}")
+        shown = dict(step)
+        if typ == "type" and "text" in shown:
+            shown["text"] = f"<{len(str(shown['text']))}字,已脱敏>"
+        log(f"step {idx}: {typ} {json.dumps(shown, ensure_ascii=False)[:160]}")
         # 前置等待(等上一步的结果落定;gate/verify 自带等待语义,不再套)
         if step.get("waitBefore") and typ not in ("gate", "verify"):
             self.wait_block(self.display, step["waitBefore"], "waitBefore")
 
         if typ == "open":
             args = ["open"]
-            for k in ("width", "height", "dpi"):
-                if step.get(k):
-                    args.append(step[k])
+            if any(step.get(k) for k in ("width", "height", "dpi")):
+                # 守护进程按位置认宽/高/dpi:三参一起发,缺的用 "-" 占位走主屏默认,
+                # 只发写了的字段会错位(如只写 dpi:320 会被当成宽)
+                args += [step.get(k) or "-" for k in ("width", "height", "dpi")]
             res, _ = mika_ok(args)
             if not res.get("ok"):
                 raise StepFail(idx, f"open 失败: {res.get('error')}")
@@ -492,6 +497,9 @@ def main():
     with open(path, encoding="utf-8") as f:
         recipe = json.load(f)
     name = recipe.get("name") or os.path.splitext(os.path.basename(path))[0]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", str(name)) or ".." in str(name):
+        print(f"配方 name 不合法: {name!r}(只许字母/数字/._-,且以字母或数字开头;它会拼进同步命令与日志文件名)")
+        return 2
     os.makedirs(LOG_DIR, exist_ok=True)
     try:
         if local_mode:

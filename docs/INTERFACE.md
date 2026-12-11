@@ -142,7 +142,7 @@ mikaop ping    # {"ok":true,"pid":12345,"displays":[]}
 技能包「带着用户启用」第 2 步；本脚本不负责通道本身）。
 USB 插线自动识别唯一设备；无线调试先 `pair` 再 `connect`
 （配对地址和连接地址端口不同，别混）。环境变量 `ADB_BIN` 指定 adb 路径，
-`TARTOP_SERIAL` 指定设备。
+`TARTOP_SERIAL` 或 `ANDROID_SERIAL` 指定设备（前者优先，run.py 同样认这两个）。
 
 | 命令 | 说明 |
 |---|---|
@@ -182,13 +182,13 @@ USB 插线自动识别唯一设备；无线调试先 `pair` 再 `connect`
 
 | type | 字段 | 行为 |
 |---|---|---|
-| `open` | 可选 `width/height/dpi` | 开虚拟屏 |
-| `launch` | `package` | 启动应用，code 0/4 算成功 |
+| `open` | 可选 `width/height/dpi`（可只给其中几个，缺的用主屏默认） | 开虚拟屏 |
+| `launch` | `package`，可选 `freshStart`（true=先强停再冷启动） | 启动应用，code 0/4 算成功 |
 | `waitfor` | `texts`, `timeoutMs` | 等任一文字出现，超时失败 |
 | `verify` | `texts`, `timeoutMs` | 终点断言，同 waitfor 实现 |
 | `tap` | `text`（锚点）和/或 `x/y`（坐标兜底） | 先查树定位锚点（精确优先，其次最深、其次面积最小），找不到退回坐标 |
 | `swipe` | `x1,y1,x2,y2`, 可选 `durationMs` | 滑动 |
-| `type` | `text` | 输入文字 |
+| `type` | `text` | 输入文字（日志里 text 脱敏只记字数；配方文件本身明文，别把密码写进配方） |
 | `key` | `key` | 按键 |
 | `gate` | `okTexts`, `captchaTexts`, `timeoutMs` | 人工步：命中 okTexts 跳过，命中 captchaTexts 暂停 |
 | `close` | — | 关会话屏 |

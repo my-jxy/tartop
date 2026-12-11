@@ -84,13 +84,13 @@ displayId）。步骤通用字段：
 
 | type | 字段 | 行为 |
 |---|---|---|
-| `open` | 可选 `width/height/dpi` | 开虚拟屏，记为会话屏 |
-| `launch` | `package` | 在会话屏启动应用；code 0/4 算成功，其余（如 1=主屏在用、7=另一块虚拟屏在用）算失败并报原因 |
+| `open` | 可选 `width/height/dpi`（可只给其中几个，缺的用主屏默认） | 开虚拟屏，记为会话屏 |
+| `launch` | `package`，可选 `freshStart`（true=先强停再冷启动，防停在半路页面） | 在会话屏启动应用；code 0/4 算成功，其余（如 1=主屏在用、7=另一块虚拟屏在用）算失败并报原因 |
 | `waitfor` | `texts`, `timeoutMs` | 等任一文字出现，超时即失败 |
 | `verify` | `texts`, `timeoutMs` | 终点断言，与 waitfor 同实现；语义上是「到达这里必须成立」 |
 | `tap` | `text`（锚点）, `x/y`（坐标兜底）, 或只有 `x/y` | 有锚点先现查树定位（精确匹配优先，其次最深、其次面积最小，用命中节点中心点）；锚点找不到且有坐标则退回坐标（日志会注明），都没有 → 失败停步 |
 | `swipe` | `x1,y1,x2,y2`, 可选 `durationMs` | 滑动 |
-| `type` | `text` | 输入文字（回放器负责 base64） |
+| `type` | `text` | 输入文字（回放器负责 base64；日志里 text 脱敏只记字数，但配方文件本身是明文，别把密码写进配方） |
 | `key` | `key` | 按键名（back/home/enter/…，同 mikaop key） |
 | `gate` | `okTexts`, `captchaTexts`, `timeoutMs` | 人工步，见第 4 节 |
 | `close` | — | 关会话屏 |
@@ -124,7 +124,12 @@ recipes/run.sh <配方名|配方路径> [--from-step N] [--local]
 
 默认设备侧回放（v2）：run.py 把配方同步到手机、调守护进程 `recipe run`、
 拉回逐步日志（原样打印）与存证截图，状态文件照旧写 `recipes/state/`。
-`--local` 是 v1 电脑侧逐步驱动的回退开关，语义与退出码不变。
+`--local` 是 v1 电脑侧逐步驱动的回退开关，语义与退出码不变；它读树要经
+`phone.sh`，`run.sh` 会自动把 `TARTOP_PHONE_SH` 指到同仓库的 `tools/phone.sh`，
+自备脚本时自己设这个变量覆盖。
+多台设备时用 `TARTOP_SERIAL` 或 `ANDROID_SERIAL` 指定序列号（run.py 与
+phone.sh 都认这两个，`TARTOP_SERIAL` 优先）。配方 `name` 只许字母/数字/`._-`
+且以字母或数字开头（会拼进同步命令与日志文件名，不合法直接报用法错误）。
 
 - 退出码：`0` 成功；`1` 某步失败；`42` gate 暂停；`2` 用法/配方错误
   （含续跑时找不到可接管的屏）；`3` 通道或守护进程错误。
