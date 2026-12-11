@@ -105,16 +105,24 @@ Muse 一步步带着走：**先检测状态，再分步引导，每步用人话�
 
    - **路线 A（推荐）：用户常开电脑中继。** 电脑与手机同局域网
      （或 USB 连着），电脑侧跑 adb 和 `tools/phone.sh`；Muse 经
-     内置 Tailscale 客户端加入用户的 tailnet（运行 tailscale up
-     出批准链接、发给用户点批准），再经代理 CONNECT 到电脑的
-     SSH，在电脑上执行命令。门槛：要一台常开电脑，电脑装
-     Tailscale + 开 SSH + 装 adb。好处是稳：USB 能用、无线调试
+     内置 Tailscale 客户端加入用户的 tailnet：Muse 运行
+     `/opt/hatch/bin/tailscale up`，命令输出一个批准链接，把链接
+     发给用户，用户打开链接、用自己的 Tailscale 账号批准名为
+     `muse` 的设备，批准完告诉 Muse，Muse 再用 status 确认
+     连接（链接五天有效，过期重跑 up）。再经代理 CONNECT 到
+     电脑的 SSH，在电脑上执行命令。门槛：要一台常开电脑，
+     电脑装 Tailscale + 开 SSH + 装 adb。Windows 电脑也可以
+     （未实测）：装 Tailscale 登录同一 tailnet、启用 OpenSSH
+     服务器、装 platform-tools 拿 adb 并加 PATH，phone.sh
+     在 WSL 或 Git Bash 里跑。好处是稳：USB 能用、无线调试
      端口不用反复报、电脑还能顺带构建装机。本机实测形态与此
-     接近（常开电脑 + tailnet 转发）。
+     接近（常开电脑 + tailnet 转发）。用户手机有 root 的，
+     也可以照作者同款方法：TailMate（KernelSU 模块）进
+     tailnet + VD-dropbear 开 SSH，只限 root 用户。
    - **手机装 Tailscale 直连：对国内用户不成立，不要引导。**
      安卓 VPN 槽位只有一个，国内用户用 Muse 本来就要开代理
      VPN，槽位已被占，手机 Tailscale App 进不来。本机那套
-     TailMate+dropbear 是 root 模块，别人没有 root 也用不了。
+     TailMate+dropbear 是 root 模块，只限 root 用户照同款方法用。
      只有不用代理 VPN 的用户才谈得上这条，且无线调试端口
      每次开关都变、adbd 是否在 VPN 接口监听未实测。
    - **路线 B（无电脑方向，还没做）：Cloudflare Tunnel 出站。**
@@ -125,7 +133,7 @@ Muse 一步步带着走：**先检测状态，再分步引导，每步用人话�
      光有隧道还不够，完整链路有三层，缺一层都干不了活：
      ①通道，CF Tunnel 把云端请求送到手机；②执行端点，手机上
      要有东西接请求、执行命令（本机是 root 模块里的 dropbear
-     SSH，别人没有 root 用不了）；③shell 身份，守护进程要以
+     SSH，只限 root 用户）；③shell 身份，守护进程要以
      shell 身份拉起才有操控权限，App 自己进程的身份不够，
      没 root 时靠无线调试配对拿，类似 Shizuku。Termux 不是
      必须，但过渡形态可以让用户装 Termux，一包解决②
@@ -167,7 +175,7 @@ Muse 一步步带着走：**先检测状态，再分步引导，每步用人话�
    解释：「我住在云端，够不着你的手机，这一步是先给我修一条
    到你手机的路；路通了之后干活在虚拟屏上，不占你的屏幕。」
    开发者选项没开的，先带他开（关于手机连点版本号），一次一步。
-3. **装挞控**：APK 从发布包取，`adb install` 装；装完回读
+3. **装挞控**：APK 从仓库 Releases 下预编译包（debug 签名），`adb install` 装；装完回读
    `pm path` 确认。人话解释：「这是干活的应用本体，平时没图标、
    不常驻，用的时候我才拉起，用完关掉。」
 4. **开无障碍**：读控件树靠它。能命令写回就命令写回（见「首次

@@ -293,8 +293,9 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 - 配方录制只覆盖虚拟屏动作；主屏动作不入账，也不能进配方。
 - 输入注入只支持虚拟屏；主屏靠 adbd `input` + `pulse`。
 - 守护进程回放配方期间是同步闭环，其他命令排队等它跑完。
-- 不一定需要 root，但要先有一条云端到手机的通道（现在只有常开
-  电脑中继 + Tailscale 一条；手机 Tailscale 直连因 VPN 槽位被
+- 不一定需要 root，但要先有一条云端到手机的通道（root 用户可照
+  作者同款 TailMate+dropbear 方法；没 root 走常开电脑中继 +
+  Tailscale；手机 Tailscale 直连因 VPN 槽位被
   代理占着，国内用户用不了；Cloudflare Tunnel 出站路线还没做），通道末端那台
   机器再经 USB 或无线调试连 adb，
   读树要无障碍权限，小窗预览要悬浮窗权限。纯手机端自助启用没做。

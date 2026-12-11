@@ -14,13 +14,15 @@
 
 核心问题只有一个：Muse 在云端，手机在你家局域网和 NAT 后面，云端连不上。USB、无线调试只是「电脑↔手机」那一段，解决不了云端到你家的路。先通通道，再谈 adb。
 
-**作者自己怎么解决的（已实测，别人照抄不了）：** 手机有 root，装了 TailMate（KernelSU 模块，Native TUN，不占安卓的 VPN 槽位）让手机进 tailnet，再用 VD-dropbear 在手机上开 SSH。云端经 tailnet 到手机，转发 adb，拉起守护进程。这套依赖 root 模块，没有 root 就没有。
+**作者自己怎么解决的（已实测，只限 root 用户）：** 手机有 root，装了 TailMate（KernelSU 模块，Native TUN，不占安卓的 VPN 槽位）让手机进 tailnet，再用 VD-dropbear 在手机上开 SSH。云端经 tailnet 到手机，转发 adb，拉起守护进程。你的手机有 root、能装 KernelSU 模块，就可以照同款方法做；没 root 走下面的电脑中继。
 
-**推荐别人用：常开电脑中继。** 家里一台常开电脑装 Tailscale、开 SSH、装 adb；手机用 USB 或无线调试连这台电脑；Muse 加入你的 tailnet（你点批准），SSH 到电脑上跑 `tools/phone.sh`。不要 root。这一形态和作者长期实测的 tailnet 转发接近，通用版 `phone.sh` 已在作者手机上真机验证；但无线调试配对全流程、USB 直连、其他机型还没验证，陌生用户照技能包引导走通全程也还没实测。
+**没 root 推荐：常开电脑中继。** 家里一台常开电脑装 Tailscale、开 SSH、装 adb；手机用 USB 或无线调试连这台电脑；Muse 运行它内置的 Tailscale 客户端加入你的 tailnet——Muse 那边运行后会给出一个批准链接发给你，你打开链接、用自己的 Tailscale 账号批准这台名为 `muse` 的设备，批准完告诉 Muse，它再确认连接。之后 Muse 经 tailnet SSH 到你的电脑，在电脑上跑 `tools/phone.sh`。这一形态和作者长期实测的 tailnet 转发接近，通用版 `phone.sh` 已在作者手机上真机验证；但无线调试配对全流程、USB 直连、其他机型还没验证，陌生用户照技能包引导走通全程也还没实测。
+
+Windows 电脑也能当中继（未实测）：装 Tailscale 并登录同一 tailnet；设置里启用 OpenSSH 服务器；装 Android platform-tools 拿到 adb 并加进 PATH；`tools/phone.sh` 是 shell 脚本，在 WSL 或 Git Bash 里跑。Muse 经 SSH 连进来后同样在 WSL/Git Bash 里执行它。上面这套 Windows 做法没有在真机上走通验证，卡在哪一步以实际为准，技能包里有分支处理。
 
 **手机装 Tailscale 直连：国内用户不成立。** 安卓 VPN 槽位只有一个，用 Muse 要开的代理 VPN 已经占了，Tailscale App 进不来。不用代理 VPN 的用户理论上可以试，但 adbd 是否在 VPN 接口监听未实测。
 
-**没有电脑的路线还没做。** 方向是手机跑 cloudflared 出站连 Cloudflare Tunnel，Muse 经 CF 访问：不占 VPN 槽位、不要 root。但光有隧道不够，要三层齐：①通道（CF Tunnel）；②执行端点，手机上要有东西接请求执行命令（过渡可用 Termux 的 sshd，产品形态要挞控内置命令桥）；③shell 身份，守护进程要以 shell 身份运行才有操控权限，没 root 靠无线调试配对拿。隧道只能转发守护进程命令口并加 Access 鉴权，不能转发裸 adb，adb 等于整机控制权。命名隧道还要一个托管在 CF 的域名。这条路线没有实现，没有常开电脑的话目前用不了。
+**没有电脑的路线还没做。** 方向是手机跑 cloudflared 出站连 Cloudflare Tunnel，Muse 经 CF 访问：不占 VPN 槽位、不要 root。但光有隧道不够，要三层齐：①通道（CF Tunnel）；②执行端点，手机上要有东西接请求执行命令（过渡可用 Termux 的 sshd，产品形态要挞控内置命令桥）；③shell 身份，守护进程要以 shell 身份运行才有操控权限，没 root 靠无线调试配对拿。隧道只能转发守护进程命令口并加 Access 鉴权，不能转发裸 adb，adb 等于整机控制权。命名隧道还要一个托管在 CF 的域名。这条路线没有实现，没有常开电脑、手机也没 root 的话目前用不了。
 
 你也可以自行解决通道：任何能让云端 Muse 安全够到一台可跑 adb 的机器的方法都行，技能包按「通道已通」往下走。底线一条：不要把裸 adb 暴露到公网。
 
@@ -71,19 +73,21 @@
 
 - 只在小米 17 / HyperOS 4（Android 17）上实测过，其他机型和系统没验证。
 - 岛是 HyperOS 专属，其他品牌没有岛，操控部分照常能用，降级表现未验证。
-- 安装有门槛：先要一条云端到手机的通道（见「通道」一节；没有常开电脑目前用不了），通道末端那台机器再经 USB 或无线调试连 adb；读控件树要开无障碍权限，小窗预览要悬浮窗权限（首次授权完整路径还没实测）。不一定需要 root。纯手机端自助启用没做。
+- 安装有门槛：先要一条云端到手机的通道（见「通道」一节；没 root 又没有常开电脑目前用不了），通道末端那台机器再经 USB 或无线调试连 adb；读控件树要开无障碍权限，小窗预览要悬浮窗权限（首次授权完整路径还没实测）。不一定需要 root。纯手机端自助启用没做。
 - 配方录制只覆盖虚拟屏动作。锚点稳定化这类判断活在 Muse 一侧，按技能包完成，不用用户手动改配方。
 - App 没有行为日志，也没有「候选重复序列」自动提示。主动学配方的判断在 Muse 一侧，靠技能包，不靠 App 记录。
 
 ## 怎么用
 
-构建需要 Android SDK 和 JDK 17：
+APK 直接下载：仓库 Releases 里有预编译 APK（debug 签名，和作者手机上日常用的版本同源同版本号；debug 签名意味着它和你自己构建的包签名不同，换装时可能要先卸载旧包）。不想下预编译包的，自己构建需要 Android SDK 和 JDK 17：
 
 ```sh
 ./gradlew :app:assembleDebug
 ```
 
-把 `skill/tartop-phone-control/` 给你的 Muse，剩下的让它带着你走：先配好通道（常开电脑中继），再构建、装机、开无障碍权限（小窗预览另开悬浮窗）、连 adb 拉起守护进程、跑通第一个任务，技能包里都有「带着用户启用」引导，你跟着它点就行。电脑侧入口是 `tools/phone.sh`（通用版，在通道末端能碰到手机的那台机器上跑，USB 插线自动识别或无线调试 `pair`/`connect`；`up` 开场、`tree` 读树、`shot` 瘦身截图、`down` 收尾）。要接或改挞控的 Muse 看 `docs/INTERFACE.md`（守护进程命令协议、phone.sh 接口、配方格式、岛与播报、改代码入口，含哪些接口稳定、哪些可能变）；配方格式完整版见 `docs/RECIPES.md`，示例配方在 `recipes/`。
+技能包这样给 Muse：把仓库地址发给它，让它克隆后把 `skill/tartop-phone-control/` 整个目录复制到它自己的 `~/workspace/custom-skills/tartop-phone-control/`（Muse 的自定义技能就放这个目录，放好后新会话能搜到）；或者直接把 `skill/tartop-phone-control/SKILL.md` 文件发给它，让它照着做并存成技能。两种都行，前一种更省事。
+
+剩下的让它带着你走：先配好通道（root 同款方法或常开电脑中继），再装机（APK 从 Releases 下）、开无障碍权限（小窗预览另开悬浮窗）、连 adb 拉起守护进程、跑通第一个任务，技能包里都有「带着用户启用」引导，你跟着它点就行。电脑侧入口是 `tools/phone.sh`（通用版，在通道末端能碰到手机的那台机器上跑，Windows 在 WSL/Git Bash 里跑；USB 插线自动识别或无线调试 `pair`/`connect`；`up` 开场、`tree` 读树、`shot` 瘦身截图、`down` 收尾）。要接或改挞控的 Muse 看 `docs/INTERFACE.md`（守护进程命令协议、phone.sh 接口、配方格式、岛与播报、改代码入口，含哪些接口稳定、哪些可能变）；配方格式完整版见 `docs/RECIPES.md`，示例配方在 `recipes/`。
 
 ## 灵感来源
 
