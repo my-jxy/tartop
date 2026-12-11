@@ -1,0 +1,72 @@
+<resources>
+    <string name="telegram_title">Telegram</string>
+    <string name="telegram_intro">중계 서버 없이 개인 Telegram 봇을 통해 1:1 채팅으로 Mika에게 작업을 보낼 수 있습니다.</string>
+
+    <string name="telegram_status_connected">연결됨</string>
+    <string name="telegram_status_connecting">연결 중</string>
+    <string name="telegram_status_paused">일시중지됨</string>
+    <string name="telegram_status_failed">오류</string>
+    <string name="telegram_status_rebind">다시 페어링</string>
+    <string name="telegram_status_disconnected">페어링 안 됨</string>
+
+    <string name="telegram_state_connected">Telegram 봇 활성</string>
+    <string name="telegram_state_connecting">Telegram에 연결 중…</string>
+    <string name="telegram_state_connecting_sub">업데이트 대기 중</string>
+    <string name="telegram_state_paused">Telegram 일시중지됨</string>
+    <string name="telegram_state_paused_sub">재개하려면 Telegram 메시지 수신을 켜세요</string>
+    <string name="telegram_state_failed">연결 오류</string>
+    <string name="telegram_state_unbound">아직 페어링되지 않음</string>
+    <string name="telegram_state_unbound_sub">@BotFather에서 봇을 만들고 아래에서 계정을 연결하세요</string>
+
+    <string name="telegram_setup_guide_label">빠른 설정</string>
+    <string name="telegram_setup_guide_note">각 사용자가 개인 Telegram 봇을 실행하므로 메시지가 공유 서버를 거치지 않습니다.</string>
+    <string name="telegram_step1_title">1. @BotFather로 봇 만들기</string>
+    <string name="telegram_step1_sub">Telegram에서 @BotFather를 열고 /newbot을 보낸 뒤 안내에 따라 입력하세요</string>
+    <string name="telegram_open_botfather">열기</string>
+    <string name="telegram_step2_title">2. HTTP API 토큰 복사</string>
+    <string name="telegram_step2_sub">아래에 붙여넣고 확인 및 페어링을 누르면 원터치 또는 QR로 연결됩니다</string>
+
+    <string name="telegram_token_label">봇 토큰</string>
+    <string name="telegram_bot_token">API 토큰</string>
+    <string name="telegram_paste">붙여넣기</string>
+    <string name="telegram_token_privacy_note">봇 토큰은 Android Keystore로 기기에 암호화 저장되며 api.telegram.org로만 직접 전송됩니다.</string>
+    <string name="telegram_verify_and_pair">확인 및 페어링</string>
+    <string name="telegram_verifying">봇 확인 중…</string>
+    <string name="telegram_token_invalid">올바른 Telegram 봇 토큰 형식이 아닙니다 (예: 123456789:ABC…)</string>
+    <string name="telegram_verify_failed">봇 토큰을 확인할 수 없습니다. 네트워크와 토큰을 확인하세요.</string>
+
+    <string name="telegram_pair_step2_label">Telegram 계정 페어링</string>
+    <string name="telegram_pair_qr_hint">아래 Telegram에서 열기를 누르거나 다른 기기로 QR을 스캔한 뒤 Start를 눌러 계정에 잠그세요.</string>
+    <string name="telegram_open_in_telegram">Telegram에서 열기</string>
+    <string name="telegram_copy_pair_link">링크 복사</string>
+    <string name="telegram_pair_failed">페어링에 실패했거나 시간이 초과되었습니다. 다시 시도하세요.</string>
+    <string name="telegram_pair_welcome">Mika와 연결되었습니다! 이제 작업, 질문 또는 이미지를 보낼 수 있습니다.</string>
+
+    <string name="telegram_connection">연결</string>
+    <string name="telegram_receive">Telegram 메시지 수신</string>
+    <string name="telegram_allow_unlock">원격 잠금 해제 허용</string>
+    <string name="telegram_allow_unlock_sub">기본값은 꺼짐입니다. 켜면 페어링된 Telegram 채팅의 작업이 저장된 자격 증명으로 화면을 켜고 잠금 해제할 수 있습니다.</string>
+    <string name="telegram_allow_unlock_foot">원격 잠금 해제를 켜기 전에 %1$s › %2$s › %3$s에서 화면 잠금 PIN 또는 비밀번호를 저장하세요.</string>
+    <string name="telegram_bot_label">봇</string>
+    <string name="telegram_owner_label">페어링된 소유자</string>
+    <string name="telegram_test_send">테스트 보내기</string>
+    <string name="telegram_open_bot_chat">채팅 열기</string>
+    <string name="telegram_test_message">Mika 테스트 메시지입니다. Telegram 전송이 정상 작동 중입니다.</string>
+    <string name="telegram_test_ok">Telegram으로 테스트 메시지를 보냈습니다</string>
+    <string name="telegram_unbind">봇 연결 해제</string>
+    <string name="telegram_unbind_confirm">저장된 봇 토큰을 삭제하고 Telegram 계정 연결을 해제할까요? 언제든 다시 페어링할 수 있습니다.</string>
+    <string name="telegram_action_failed">Telegram 설정을 업데이트하지 못했습니다</string>
+
+    <string name="telegram_capabilities">기능</string>
+    <string name="telegram_supported">지원됨</string>
+    <string name="telegram_cap_text">텍스트 작업 및 후속 응답</string>
+    <string name="telegram_cap_images">이미지 보내기 및 받기</string>
+    <string name="telegram_cap_long_replies">긴 응답 자동 분할 (4096자 이상)</string>
+    <string name="telegram_cap_phone">휴대폰 자동화 및 원격 잠금 해제</string>
+    <string name="telegram_footer">페어링된 Telegram 사용자 ID의 1:1 개인 메시지만 허용되며 그룹 채팅 및 다른 사용자는 무시됩니다.</string>
+
+    <string name="telegram_notif_title">Mika Telegram 활성</string>
+    <string name="telegram_notif_body">페어링된 Telegram 계정의 비공개 명령 대기 중</string>
+    <string name="telegram_turn_off">끄기</string>
+    <string name="telegram_image_receive_failed">이미지를 받지 못해 작업을 시작하지 않았습니다. 이미지 수나 크기를 줄여 다시 보내주세요.</string>
+</resources>

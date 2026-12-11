@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_data_group">Dữ liệu điện thoại</string>
+    <string name="phone_data_grant">Cấp tất cả một lần</string>
+    <string name="phone_data_grant_sub">%1$d/%2$d nhóm dữ liệu đã sẵn sàng</string>
+    <string name="phone_data_grant_done">Đã cấp tất cả</string>
+    <string name="phone_data_grant_missing">Chưa cấp: %1$s</string>
+    <string name="phone_data_footer">Cho phép Mika đọc và thay đổi trực tiếp tin nhắn, nhật ký cuộc gọi, danh bạ, lịch, sức khỏe, tệp, vị trí, thời gian sử dụng và cài đặt. Trợ lý tích hợp cấp quyền một lần; không có các quyền này Mika vẫn làm việc qua màn hình của ứng dụng.</string>
+</resources>

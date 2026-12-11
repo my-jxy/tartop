@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_data_group">Telefon verileri</string>
+    <string name="phone_data_grant">Hepsine tek seferde izin ver</string>
+    <string name="phone_data_grant_sub">%2$d veri grubundan %1$d tanesi hazır</string>
+    <string name="phone_data_grant_done">Hepsine izin verildi</string>
+    <string name="phone_data_grant_missing">İzin verilmedi: %1$s</string>
+    <string name="phone_data_footer">Mika\'nın SMS, arama kaydı, kişiler, takvim, sağlık, dosyalar, konum, kullanım ve ayarları doğrudan okuyup değiştirmesini sağlar. Yerleşik yardımcı izinleri bir kez verir; izinler olmadan da Mika uygulama ekranları üzerinden çalışmaya devam eder.</string>
+</resources>

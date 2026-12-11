@@ -1,0 +1,72 @@
+<resources>
+    <string name="telegram_title">Telegram</string>
+    <string name="telegram_intro">Message Mika from a private Telegram chat using your own personal bot. No relay server is required.</string>
+
+    <string name="telegram_status_connected">Connected</string>
+    <string name="telegram_status_connecting">Connecting</string>
+    <string name="telegram_status_paused">Paused</string>
+    <string name="telegram_status_failed">Error</string>
+    <string name="telegram_status_rebind">Pair again</string>
+    <string name="telegram_status_disconnected">Not paired</string>
+
+    <string name="telegram_state_connected">Telegram bot active</string>
+    <string name="telegram_state_connecting">Connecting to Telegram…</string>
+    <string name="telegram_state_connecting_sub">Waiting for updates</string>
+    <string name="telegram_state_paused">Telegram paused</string>
+    <string name="telegram_state_paused_sub">Turn on Receive messages to resume</string>
+    <string name="telegram_state_failed">Connection error</string>
+    <string name="telegram_state_unbound">Not paired yet</string>
+    <string name="telegram_state_unbound_sub">Create a bot with @BotFather and pair your account below</string>
+
+    <string name="telegram_setup_guide_label">Quick setup</string>
+    <string name="telegram_setup_guide_note">Each user runs their own private Telegram bot so messages stay encrypted and never pass through a shared server.</string>
+    <string name="telegram_step1_title">1. Create a bot with @BotFather</string>
+    <string name="telegram_step1_sub">Open @BotFather in Telegram, send /newbot, and follow the two prompts</string>
+    <string name="telegram_open_botfather">Open</string>
+    <string name="telegram_step2_title">2. Copy the HTTP API token</string>
+    <string name="telegram_step2_sub">Paste it below and tap Verify to link your account with one tap or QR</string>
+
+    <string name="telegram_token_label">Bot token</string>
+    <string name="telegram_bot_token">API token</string>
+    <string name="telegram_paste">Paste</string>
+    <string name="telegram_token_privacy_note">Your bot token is encrypted on-device with Android Keystore and only sent directly to api.telegram.org.</string>
+    <string name="telegram_verify_and_pair">Verify &amp; pair</string>
+    <string name="telegram_verifying">Verifying bot…</string>
+    <string name="telegram_token_invalid">That does not look like a Telegram bot token (expected 123456789:ABC…)</string>
+    <string name="telegram_verify_failed">Could not verify bot token. Check your network and token.</string>
+
+    <string name="telegram_pair_step2_label">Pair your Telegram account</string>
+    <string name="telegram_pair_qr_hint">Tap Open in Telegram below (or scan this QR from another device) and press Start to lock this bot to your account.</string>
+    <string name="telegram_open_in_telegram">Open in Telegram</string>
+    <string name="telegram_copy_pair_link">Copy link</string>
+    <string name="telegram_pair_failed">Pairing failed or timed out. Please try again.</string>
+    <string name="telegram_pair_welcome">Connected to Mika! Send any task, question, or image here.</string>
+
+    <string name="telegram_connection">Connection</string>
+    <string name="telegram_receive">Receive Telegram messages</string>
+    <string name="telegram_allow_unlock">Allow remote unlock</string>
+    <string name="telegram_allow_unlock_sub">Off by default. Lets tasks from your paired Telegram chat wake and unlock the screen using your saved credential.</string>
+    <string name="telegram_allow_unlock_foot">Save a screen-lock PIN or password in %1$s › %2$s › %3$s before turning on remote unlock.</string>
+    <string name="telegram_bot_label">Bot</string>
+    <string name="telegram_owner_label">Paired owner</string>
+    <string name="telegram_test_send">Send test</string>
+    <string name="telegram_open_bot_chat">Open chat</string>
+    <string name="telegram_test_message">Hello from Mika! Telegram delivery is working.</string>
+    <string name="telegram_test_ok">Test message sent to Telegram</string>
+    <string name="telegram_unbind">Unbind bot</string>
+    <string name="telegram_unbind_confirm">Remove the saved bot token and unpair your Telegram account? You can re-pair anytime.</string>
+    <string name="telegram_action_failed">Could not update Telegram settings</string>
+
+    <string name="telegram_capabilities">Capabilities</string>
+    <string name="telegram_supported">Supported</string>
+    <string name="telegram_cap_text">Text tasks &amp; follow-up replies</string>
+    <string name="telegram_cap_images">Send &amp; receive images</string>
+    <string name="telegram_cap_long_replies">Auto-split long replies (4096+ chars)</string>
+    <string name="telegram_cap_phone">Phone automation &amp; remote unlock</string>
+    <string name="telegram_footer">Only private 1-on-1 messages from your paired Telegram user ID are accepted; group chats and other users are ignored.</string>
+
+    <string name="telegram_notif_title">Mika Telegram active</string>
+    <string name="telegram_notif_body">Listening for private commands from your paired Telegram account</string>
+    <string name="telegram_turn_off">Turn off</string>
+    <string name="telegram_image_receive_failed">The images could not be received. No task was started. Please resend fewer or smaller images.</string>
+</resources>

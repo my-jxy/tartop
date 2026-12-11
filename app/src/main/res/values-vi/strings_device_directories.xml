@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="device_dirs_title">Thư mục trên thiết bị</string>
+    <string name="device_dirs_explanation">Gợi ý thư mục giúp Mika tìm tệp. Thêm gợi ý không cấp quyền truy cập; hãy cấp phép riêng cho từng thư mục đã lưu.</string>
+    <string name="device_dirs_authorize">Cho phép đọc thư mục này</string>
+    <string name="device_dirs_recursive">Bao gồm thư mục con</string>
+    <string name="device_dirs_not_synced">Quyền chưa được đồng bộ</string>
+    <string name="device_dirs_synced">Quyền đã được đồng bộ</string>
+    <string name="device_dirs_retry_sync">Thử đồng bộ lại</string>
+    <string name="device_dirs_edit_path">Sửa đường dẫn thư mục và thử lại.</string>
+    <string name="device_dirs_not_authorized">Chưa được cấp phép</string>
+    <string name="device_dirs_write_failed">Không thể lưu cài đặt thư mục. Khởi động lại ứng dụng và thử lại.</string>
+    <string name="device_dirs_add">Thêm gợi ý thư mục</string>
+    <string name="device_dirs_edit">Gợi ý thư mục</string>
+    <string name="device_dirs_name">Tên</string>
+    <string name="device_dirs_path">Đường dẫn trên thiết bị</string>
+    <string name="device_dirs_description">Mô tả</string>
+    <string name="device_dirs_invalid">Nhập tên và đường dẫn bộ nhớ dùng chung duy nhất.</string>
+    <string name="device_dirs_delete">Xóa gợi ý</string>
+    <string name="device_dirs_save">Lưu</string>
+    <string name="device_dirs_cancel">Hủy</string>
+    <string name="device_dirs_available">Chỉ đọc / nhập</string>
+    <string name="device_dirs_missing">Không tìm thấy thư mục</string>
+    <string name="device_dirs_denied">Truy cập bị từ chối</string>
+    <string name="device_dirs_unknown">Không có trạng thái</string>
+    <string name="device_dirs_entry">Gợi ý thư mục</string>
+    <string name="device_dirs_source_preset">Đặt sẵn</string>
+    <string name="device_dirs_source_user">Do bạn sửa</string>
+    <string name="device_dirs_source_mika">Do Mika sửa</string>
+</resources>

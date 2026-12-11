@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_data_group">スマホのデータ</string>
+    <string name="phone_data_grant">まとめて許可</string>
+    <string name="phone_data_grant_sub">%2$d 件中 %1$d 件のデータが利用可能</string>
+    <string name="phone_data_grant_done">すべて許可済み</string>
+    <string name="phone_data_grant_missing">未許可:%1$s</string>
+    <string name="phone_data_footer">Mika が SMS・通話履歴・連絡先・カレンダー・ヘルスケア・ファイル・位置情報・使用時間・設定を直接読み書きできます。権限は内蔵ヘルパーが一度だけ付与します。権限がなくても Mika は各アプリの画面を操作して作業を続けます。</string>
+</resources>

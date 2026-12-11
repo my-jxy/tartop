@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_data_group">بيانات الهاتف</string>
+    <string name="phone_data_grant">منح الكل مرة واحدة</string>
+    <string name="phone_data_grant_sub">%1$d من %2$d مجموعات بيانات جاهزة</string>
+    <string name="phone_data_grant_done">تم منح الكل</string>
+    <string name="phone_data_grant_missing">لم يُمنح: %1$s</string>
+    <string name="phone_data_footer">يتيح لـ Mika قراءة الرسائل وسجل المكالمات وجهات الاتصال والتقويم والصحة والملفات والموقع والاستخدام والإعدادات وتغييرها مباشرة. يمنح المساعد المدمج الأذونات مرة واحدة؛ وبدونها يواصل Mika العمل عبر شاشات التطبيقات.</string>
+</resources>

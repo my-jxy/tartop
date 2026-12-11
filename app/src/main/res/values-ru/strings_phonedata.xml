@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_data_group">Данные телефона</string>
+    <string name="phone_data_grant">Разрешить всё сразу</string>
+    <string name="phone_data_grant_sub">Готово групп данных: %1$d из %2$d</string>
+    <string name="phone_data_grant_done">Всё разрешено</string>
+    <string name="phone_data_grant_missing">Не разрешено: %1$s</string>
+    <string name="phone_data_footer">Mika может напрямую читать и менять SMS, журнал звонков, контакты, календарь, данные о здоровье, файлы, местоположение, время использования и настройки. Встроенный помощник выдаёт разрешения один раз; без них Mika продолжает работать через экраны приложений.</string>
+</resources>

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_data_group">Datos del teléfono</string>
+    <string name="phone_data_grant">Conceder todo a la vez</string>
+    <string name="phone_data_grant_sub">%1$d de %2$d grupos listos</string>
+    <string name="phone_data_grant_done">Todo concedido</string>
+    <string name="phone_data_grant_missing">Sin conceder: %1$s</string>
+    <string name="phone_data_footer">Permite a Mika leer y cambiar directamente SMS, llamadas, contactos, calendario, salud, archivos, ubicación, uso y ajustes. El asistente integrado concede los permisos una vez; sin ellos Mika sigue trabajando a través de las pantallas de las apps.</string>
+</resources>

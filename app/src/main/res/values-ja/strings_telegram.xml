@@ -1,0 +1,72 @@
+<resources>
+    <string name="telegram_title">Telegram</string>
+    <string name="telegram_intro">自分の Telegram Bot を使って、中継サーバーなしでプライベートチャットから Mika にタスクを送信できます。</string>
+
+    <string name="telegram_status_connected">接続済み</string>
+    <string name="telegram_status_connecting">接続中</string>
+    <string name="telegram_status_paused">一時停止</string>
+    <string name="telegram_status_failed">エラー</string>
+    <string name="telegram_status_rebind">再ペアリング</string>
+    <string name="telegram_status_disconnected">未ペアリング</string>
+
+    <string name="telegram_state_connected">Telegram Bot 稼働中</string>
+    <string name="telegram_state_connecting">Telegram に接続中…</string>
+    <string name="telegram_state_connecting_sub">更新を待機しています</string>
+    <string name="telegram_state_paused">Telegram は一時停止中です</string>
+    <string name="telegram_state_paused_sub">「Telegram メッセージを受信」をオンにして再開</string>
+    <string name="telegram_state_failed">接続エラー</string>
+    <string name="telegram_state_unbound">未ペアリング</string>
+    <string name="telegram_state_unbound_sub">@BotFather で Bot を作成し、下でアカウントを連携してください</string>
+
+    <string name="telegram_setup_guide_label">クイックセットアップ</string>
+    <string name="telegram_setup_guide_note">各ユーザーが専用のプライベート Bot を運用するため、メッセージが共有サーバーを経由することはありません。</string>
+    <string name="telegram_step1_title">1. @BotFather で Bot を作成</string>
+    <string name="telegram_step1_sub">Telegram で @BotFather を開き、/newbot を送信して2つの質問に答えます</string>
+    <string name="telegram_open_botfather">開く</string>
+    <string name="telegram_step2_title">2. HTTP API トークンをコピー</string>
+    <string name="telegram_step2_sub">下に貼り付けて「確認してペアリング」をタップし、ワンタップまたは QR で連携します</string>
+
+    <string name="telegram_token_label">Bot トークン</string>
+    <string name="telegram_bot_token">API トークン</string>
+    <string name="telegram_paste">貼り付け</string>
+    <string name="telegram_token_privacy_note">Bot トークンは Android Keystore で端末内に暗号化保存され、api.telegram.org にのみ直接送信されます。</string>
+    <string name="telegram_verify_and_pair">確認してペアリング</string>
+    <string name="telegram_verifying">Bot を確認中…</string>
+    <string name="telegram_token_invalid">有効な Telegram Bot トークンの形式ではありません（例: 123456789:ABC…）</string>
+    <string name="telegram_verify_failed">Bot トークンを確認できませんでした。ネットワークとトークンを確認してください。</string>
+
+    <string name="telegram_pair_step2_label">Telegram アカウントをペアリング</string>
+    <string name="telegram_pair_qr_hint">下の「Telegram で開く」をタップ（または別端末で QR をスキャン）し、Start を押してあなたのアカウントにロックします。</string>
+    <string name="telegram_open_in_telegram">Telegram で開く</string>
+    <string name="telegram_copy_pair_link">リンクをコピー</string>
+    <string name="telegram_pair_failed">ペアリングに失敗したかタイムアウトしました。もう一度お試しください。</string>
+    <string name="telegram_pair_welcome">Mika と接続しました！ここからタスク、質問、画像を送信できます。</string>
+
+    <string name="telegram_connection">接続設定</string>
+    <string name="telegram_receive">Telegram メッセージを受信</string>
+    <string name="telegram_allow_unlock">リモート画面ロック解除を許可</string>
+    <string name="telegram_allow_unlock_sub">デフォルトはオフ。オンにすると、ペアリング済み Telegram チャットからのタスクで保存済みの認証情報を使って画面を起動・解除できます。</string>
+    <string name="telegram_allow_unlock_foot">リモート解除をオンにする前に、%1$s › %2$s › %3$s で画面ロックの PIN またはパスワードを保存してください。</string>
+    <string name="telegram_bot_label">Bot</string>
+    <string name="telegram_owner_label">ペアリング済みオーナー</string>
+    <string name="telegram_test_send">テスト送信</string>
+    <string name="telegram_open_bot_chat">チャットを開く</string>
+    <string name="telegram_test_message">Mika からのテストメッセージです。Telegram 配信は正常に動作しています。</string>
+    <string name="telegram_test_ok">テストメッセージを Telegram に送信しました</string>
+    <string name="telegram_unbind">Bot の連携を解除</string>
+    <string name="telegram_unbind_confirm">保存された Bot トークンを削除し、Telegram アカウントの連携を解除しますか？いつでも再ペアリングできます。</string>
+    <string name="telegram_action_failed">Telegram 設定を更新できませんでした</string>
+
+    <string name="telegram_capabilities">対応機能</string>
+    <string name="telegram_supported">対応</string>
+    <string name="telegram_cap_text">テキストタスクと追加の返信</string>
+    <string name="telegram_cap_images">画像の送受信</string>
+    <string name="telegram_cap_long_replies">長文返信の自動分割（4096文字以上）</string>
+    <string name="telegram_cap_phone">スマホ自動操作とリモートロック解除</string>
+    <string name="telegram_footer">ペアリング済みの Telegram ユーザー ID からの1対1のプライベートメッセージのみ受け付けます。グループや他人のメッセージは無視されます。</string>
+
+    <string name="telegram_notif_title">Mika Telegram 稼働中</string>
+    <string name="telegram_notif_body">ペアリング済み Telegram アカウントからのコマンドを待機中</string>
+    <string name="telegram_turn_off">オフにする</string>
+    <string name="telegram_image_receive_failed">画像を受信できなかったためタスクを開始しませんでした。枚数やサイズを減らして再送してください。</string>
+</resources>

@@ -1,0 +1,72 @@
+<resources>
+    <string name="telegram_title">Telegram</string>
+    <string name="telegram_intro">使用你自己的 Telegram 機器人，在私訊裡傳送任務給 Mika，無需經過中繼伺服器。</string>
+
+    <string name="telegram_status_connected">已連線</string>
+    <string name="telegram_status_connecting">連線中</string>
+    <string name="telegram_status_paused">已暫停</string>
+    <string name="telegram_status_failed">連線異常</string>
+    <string name="telegram_status_rebind">需重新配對</string>
+    <string name="telegram_status_disconnected">未配對</string>
+
+    <string name="telegram_state_connected">Telegram 機器人運行中</string>
+    <string name="telegram_state_connecting">正在連線 Telegram…</string>
+    <string name="telegram_state_connecting_sub">等待新訊息</string>
+    <string name="telegram_state_paused">Telegram 已暫停</string>
+    <string name="telegram_state_paused_sub">開啟「接收 Telegram 訊息」即可恢復</string>
+    <string name="telegram_state_failed">連線錯誤</string>
+    <string name="telegram_state_unbound">尚未配對</string>
+    <string name="telegram_state_unbound_sub">透過 @BotFather 建立機器人並在下方完成配對</string>
+
+    <string name="telegram_setup_guide_label">快速設定</string>
+    <string name="telegram_setup_guide_note">每位使用者使用自己的私有 Telegram 機器人，訊息直連官方介面，不經過任何第三方伺服器。</string>
+    <string name="telegram_step1_title">1. 在 @BotFather 建立機器人</string>
+    <string name="telegram_step1_sub">在 Telegram 開啟 @BotFather，傳送 /newbot 並依提示完成兩步命名</string>
+    <string name="telegram_open_botfather">開啟</string>
+    <string name="telegram_step2_title">2. 複製 HTTP API 權杖</string>
+    <string name="telegram_step2_sub">貼到下方並點擊「驗證並配對」，隨後一鍵或掃碼即可綁定你的帳號</string>
+
+    <string name="telegram_token_label">機器人權杖</string>
+    <string name="telegram_bot_token">API 權杖</string>
+    <string name="telegram_paste">貼上</string>
+    <string name="telegram_token_privacy_note">機器人權杖使用 Android Keystore 加密儲存在本機，僅直接傳送至 api.telegram.org。</string>
+    <string name="telegram_verify_and_pair">驗證並配對</string>
+    <string name="telegram_verifying">正在驗證機器人…</string>
+    <string name="telegram_token_invalid">這不像有效的 Telegram 機器人權杖（格式應為 123456789:ABC…）</string>
+    <string name="telegram_verify_failed">無法驗證機器人權杖，請檢查網路和權杖內容。</string>
+
+    <string name="telegram_pair_step2_label">配對你的 Telegram 帳號</string>
+    <string name="telegram_pair_qr_hint">點擊下方「在 Telegram 中開啟」（或用另一台裝置掃碼），然後點擊 Start 即可將機器人鎖定到你的帳號。</string>
+    <string name="telegram_open_in_telegram">在 Telegram 中開啟</string>
+    <string name="telegram_copy_pair_link">複製連結</string>
+    <string name="telegram_pair_failed">配對失敗或已逾時，請重試。</string>
+    <string name="telegram_pair_welcome">已連線 Mika！現在可以在這裡傳送任務、提問或圖片。</string>
+
+    <string name="telegram_connection">連線設定</string>
+    <string name="telegram_receive">接收 Telegram 訊息</string>
+    <string name="telegram_allow_unlock">允許遠端亮屏與解鎖</string>
+    <string name="telegram_allow_unlock_sub">預設關閉。開啟後，來自已配對 Telegram 私訊的任務可使用已儲存的鎖屏憑證亮屏並解鎖裝置。</string>
+    <string name="telegram_allow_unlock_foot">開啟遠端解鎖前，請先在「%1$s › %2$s › %3$s」儲存鎖屏 PIN 或密碼。</string>
+    <string name="telegram_bot_label">機器人</string>
+    <string name="telegram_owner_label">已配對機主</string>
+    <string name="telegram_test_send">傳送測試訊息</string>
+    <string name="telegram_open_bot_chat">開啟對話</string>
+    <string name="telegram_test_message">來自 Mika 的測試訊息：Telegram 投遞運作正常。</string>
+    <string name="telegram_test_ok">測試訊息已傳送至 Telegram</string>
+    <string name="telegram_unbind">解除綁定</string>
+    <string name="telegram_unbind_confirm">確定移除已儲存的機器人權杖並解除綁定目前的 Telegram 帳號嗎？之後可隨時重新配對。</string>
+    <string name="telegram_action_failed">無法更新 Telegram 設定</string>
+
+    <string name="telegram_capabilities">支援能力</string>
+    <string name="telegram_supported">已支援</string>
+    <string name="telegram_cap_text">文字任務與追問回覆</string>
+    <string name="telegram_cap_images">收發圖片附件</string>
+    <string name="telegram_cap_long_replies">超長回覆自動分段（4096+ 字元）</string>
+    <string name="telegram_cap_phone">手機自動化與遠端解鎖</string>
+    <string name="telegram_footer">僅接收來自已配對 Telegram 使用者 ID 的一對一私訊，群組聊天和其他使用者訊息會被自動忽略。</string>
+
+    <string name="telegram_notif_title">Mika Telegram 運行中</string>
+    <string name="telegram_notif_body">正在監聽來自已配對 Telegram 帳號的私訊指令</string>
+    <string name="telegram_turn_off">關閉</string>
+    <string name="telegram_image_receive_failed">圖片接收失敗，本次未啟動任務，請減少圖片數量或大小後重試。</string>
+</resources>

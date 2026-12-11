@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_data_group">داده‌های گوشی</string>
+    <string name="phone_data_grant">اعطای همه با یک بار</string>
+    <string name="phone_data_grant_sub">%1$d از %2$d گروه داده آماده است</string>
+    <string name="phone_data_grant_done">همه اعطا شد</string>
+    <string name="phone_data_grant_missing">اعطا نشد: %1$s</string>
+    <string name="phone_data_footer">به Mika اجازه می‌دهد پیامک، تماس‌ها، مخاطبان، تقویم، سلامت، فایل‌ها، مکان، میزان استفاده و تنظیمات را مستقیم بخواند و تغییر دهد. دستیار داخلی مجوزها را یک بار می‌دهد؛ بدون آن‌ها Mika همچنان از طریق صفحه‌های برنامه‌ها کار می‌کند.</string>
+</resources>

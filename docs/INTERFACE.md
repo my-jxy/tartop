@@ -1,0 +1,305 @@
+# 挞控接口文档
+
+这份文档写给要接挞控、改挞控的 Muse（或其他智能体）。挞控还是半成品，
+只在一台小米 17 / HyperOS 4（Android 17）上实测过，接口会变。文档里标了
+哪些相对稳定、哪些随时可能改，照着这个预期接。
+
+操控流程和规矩（什么时候该点、怎么收尾、主动学习怎么判断）在技能包
+`skill/tartop-phone-control/SKILL.md`，本文只写协议和入口。两边冲突时以技能为准。
+
+## 稳定程度
+
+相对稳定，改动会尽量兼容：
+
+- 守护进程入口类名 `com.wangzan101.mika.shell.MikaCtlMain`（写死在调用命令里）
+- 守护进程命令名与参数顺序（见下表）
+- 返回的单行 JSON 形态：成功带 `"ok":true`，失败带 `"ok":false,"error":"..."`
+- 配方文件格式（顶层 `version: 1`，步骤语义见「配方」节）
+- `tools/phone.sh` 的命令面
+
+可能变，不要写死依赖：
+
+- 文件通道的目录布局（`/data/local/tmp/mikaop/` 下的具体文件名）
+- 岛的短标文案、时长参数、布局细节（HyperOS 专属，其他品牌没有）
+- 实时预览的镜像路径和心跳间隔
+- 读树节点数上限、截图默认尺寸/质量等调优参数
+- 内部类包名 `com.wangzan101.mika.*` 下除入口类以外的任何类
+
+## 形态
+
+- 手机上跑一个 shell 身份（uid 2000）的守护进程，电脑侧用一次性客户端发命令。
+  两者都是 `app_process` 跑同一个入口类：参数 `daemon` 是守护进程，
+  其余参数是客户端命令。
+- 守护进程在自己进程内持有操控层，不依赖 App 界面进程，App 没打开也能用。
+- 命令通道是文件：客户端把命令写进 `/data/local/tmp/mikaop/req/`，
+  守护进程轮询执行（约 100ms），结果以单行 JSON 写回 `resp/`，
+  客户端打印到 stdout，退出码 0=成功、1=失败（配方命令另有退出码，见「配方」）。
+- 截图、控件树、日志等产物都落在 `/data/local/tmp/mikaop/` 下。
+
+直接调守护进程（一般不用，`tools/phone.sh` 已经包好）：
+
+```sh
+APK=$(pm path com.an.tartop | sed 's/^package://')
+CTL="com.wangzan101.mika.shell.MikaCtlMain"
+mikaop() { CLASSPATH=$APK app_process /system/bin $CTL "$@"; }
+
+# 启动守护进程（已在跑时以退出码 3 拒绝重复启动）
+setsid sh -c "CLASSPATH=$APK app_process /system/bin $CTL daemon" \
+  >/data/local/tmp/mikaop/daemon.out 2>&1 &
+mikaop ping    # {"ok":true,"pid":12345,"displays":[]}
+```
+
+两个坑先说清：
+
+- 守护进程和客户端必须走 adbd 的 shell 上下文。用 root 的 `su 2000`
+  拉不活守护进程（实测进程不存活且无报错）。
+- 守护进程没跑时，客户端是**空输出 + 退出码 0**。判活只能看输出里
+  有没有 `"ok":true`，不能看退出码。
+
+## 守护进程命令
+
+坐标都是虚拟屏的逻辑坐标。`displayId` 由 `open` 返回，主屏固定是 0。
+
+| 命令 | 参数 | 说明 |
+|---|---|---|
+| `ping` | — | 存活与当前虚拟屏列表 |
+| `stop` | — | 关全部虚拟屏、收岛、退出守护进程 |
+| `open` | `[宽 高 dpi]` | 开虚拟屏，默认用主屏分辨率与 dpi。返回 `displayId/width/height/dpi` |
+| `close` | `<displayId>` | 关一块屏，屏上的应用随之结束 |
+| `closeall` | — | 关全部虚拟屏 |
+| `launch` | `<displayId> <包名>` | 在虚拟屏启动应用，返回 `code`（见下） |
+| `top` | `<displayId>` | 这块屏最上面的 Activity 与 taskId |
+| `tree` | `<displayId>` | 读无障碍控件树，落盘 JSON + 文本版，返回路径 |
+| `shot` / `shotjpg` | `<displayId> [宽] [质量]` | 瘦身截图（缩放+JPEG），默认宽 720、质量 60 |
+| `shotfull` | `<displayId>` | 全图 PNG，只在取证时用 |
+| `shrink` | `<图片路径> [宽] [质量]` | 把已有图片瘦身成同名 `.jpg` |
+| `tap` | `<displayId> <x> <y>` | 点按 |
+| `swipe` | `<displayId> <x1> <y1> <x2> <y2> [时长ms]` | 滑动，默认 300ms |
+| `key` | `<displayId> <键名或keycode>` | back/home/enter/del/tab/esc/方向键/menu/search/space/power/recent 等 |
+| `type` | `<displayId> <文字的UTF-8 Base64>` | 输入文字，结果 `method` 标明直输还是粘贴 |
+| `waitfor` | `<displayId> <目标JSON数组的Base64> <timeoutMs>` | 设备侧轮询控件树，任一目标文字子串命中即返回 |
+| `record` | `start\|stop\|status` | 录制经过守护进程的动作，草稿落 `record-draft.json` |
+| `recipe` | `run <配方文件名> [起始步] \| status` | 设备侧回放配方，见「配方」 |
+| `island` | `step <Base64文字> [glow on\|off] \| status \| glow \| show \| hide` | 岛的语义步骤与显隐，见「超级岛」 |
+| `pulse` | `<动作> [目标] [end]` | 主屏动作的岛短标脉冲，见「超级岛」 |
+| `play` | `<手机上的WAV路径>` | 播本地音频，见「语音播报」 |
+
+任意命令可带 `--step <Base64文字>`，顺带设定岛的语义标题（粘性，
+直到下一条带 `--step` 的命令替换）。
+
+几个命令的细节：
+
+- `launch` 的 `code`：0=已启动；1=用户正在主屏用这个应用，不启动、
+  不打扰主屏（这是保护，不是故障）；2=没有可启动的入口；
+  4=本想冷启动但它在别的屏有任务，改为普通启动；其余=出错。
+- `tree` 的 JSON 顶层是 `windows[]`，每窗带
+  `display_id/id/type/title/bounds/active/focused`，`root` 是控件树，
+  节点含 `package/class/resource_id/text/description/password/bounds/
+  clickable/editable/enabled/visible/children`。密码框及其子树不输出文字。
+  节点数上限 2500、深度 60。主屏（0）也能读。读树依赖无障碍服务已启用，
+  没启用时报 `accessibility service not enabled`。
+- `shot` 返回小图尺寸和原始尺寸（`width/height`、`origWidth/origHeight`），
+  在小图上量的坐标按比例换算回原始坐标再点。虚拟屏画面和参数都没变时
+  返回 `"unchanged":true`，可以跳过拉图。刚开屏还没帧时自动等约 3 秒，
+  仍无帧返回 `{"ok":false,"error":"no frame yet..."}`。
+- 输入命令（tap/swipe/key/type）只认虚拟屏，`tap 0` 报
+  `no such display: 0`。主屏手势走 adbd 的 `input` 命令，
+  并用 `pulse` 给岛补短标。`tree` 和 `shot` 支持 0。
+- `type` 纯 ASCII 走按键事件直输，含中文等字符走剪贴板粘贴，
+  粘完延后约 300ms 自动还原用户原剪贴板。
+- `waitfor` 是子串匹配：终点文案带变量时（如「已连续签到 230 天」）
+  给稳定片段即可。超时返回 `ok:false`、退出码 1。
+
+常见错误：
+
+| 现象 | 原因 |
+|---|---|
+| 客户端空输出、退出码 0 | 守护进程没在跑 |
+| `timeout waiting for daemon` | 守护进程没跑，或重装后 APK 路径变了（重新 `pm path` 取） |
+| `no such display` | 屏已关，或守护进程重启过（重启后屏全没了，重新 `open`） |
+| `accessibility service not enabled` | 无障碍组件不在启用列表，见「无障碍自愈」 |
+| `launch` code=1 | 应用正在主屏被使用，预期保护 |
+
+状态与日志：`status.json`（pid + 屏列表）、`daemon.log`、`daemon.out`，
+都在 `/data/local/tmp/mikaop/`。
+
+## phone.sh 通用版接口
+
+`tools/phone.sh` 是给新用户的电脑侧入口，在通道末端能碰到手机的
+那台机器上跑（Muse 在云端，够不着用户局域网，通道怎么通见
+技能包「带着用户启用」第 2 步；本脚本不负责通道本身）。
+USB 插线自动识别唯一设备；无线调试先 `pair` 再 `connect`
+（配对地址和连接地址端口不同，别混）。环境变量 `ADB_BIN` 指定 adb 路径，
+`TARTOP_SERIAL` 指定设备。
+
+| 命令 | 说明 |
+|---|---|
+| `pair <地址:端口> <配对码>` / `connect <地址:端口>` | 无线调试配对与连接，connect 会记住地址 |
+| `status` | 连接、挞控安装、无障碍组件、守护进程状态 |
+| `up '岛文字'` | 开场：连 adb → 无障碍自愈 → 拉守护进程 → 上岛开光圈 |
+| `open` / `close <id>` | 开/关虚拟屏（透传守护进程） |
+| `launch <id> <包名>` | 虚拟屏启动应用（透传） |
+| `tree <id> [--step '步骤']` | 读树，打印紧凑文本（只留文字/可点节点+中心坐标），全量 JSON 落本地 `/tmp/phone-tree-<id>.json` |
+| `shot <id> [宽] [质量] [--step '步骤']` | 瘦身截图拉回本地 `/tmp/phone-shot-<id>.jpg`，0=主屏 |
+| `tap/swipe/type/key/waitfor ...` | 透传守护进程，参数同上表 |
+| `step '步骤文字'` | 换岛语义步骤，建议 ≤9 字 |
+| `pulse <动作> [目标] [end]` | 主屏动作脉冲 |
+| `play <手机上音频路径>` | 语音播报 |
+| `down [--disconnect]` | 收尾：关虚拟屏 → 停守护进程（自动收岛）→ 模式切回 virtual |
+
+`tree` 的紧凑文本由同目录 `tools/tree-compact.py` 生成；
+要原始 JSON 直接读 `/tmp/phone-tree-<id>.json`，别改脚本输出口径。
+
+## 配方
+
+配方是 JSON 文件，一条流程一个文件。回放整条在守护进程内闭环执行
+（v2 设备侧回放），电脑侧只同步文件、触发一次、收日志。
+格式规范的完整版在 `docs/RECIPES.md`，示例在 `recipes/`。
+
+顶层字段：`name`、`title`、`version`（现为 1）、`description`、`steps[]`。
+单屏流程：`open` 步建会话屏，后续步骤默认作用于它，配方里不写 displayId。
+
+步骤通用字段：`type`（必填）、`waitBefore`/`waitAfter`
+（`{"texts":[...],"timeoutMs":毫秒}`，动作前/后等任一文字出现；
+等某步结果写在那一步的 `waitAfter`）、`postMs`（系统级短延时，
+不许拿它等应用加载，等应用一律 waitfor）。
+
+| type | 字段 | 行为 |
+|---|---|---|
+| `open` | 可选 `width/height/dpi` | 开虚拟屏 |
+| `launch` | `package` | 启动应用，code 0/4 算成功 |
+| `waitfor` | `texts`, `timeoutMs` | 等任一文字出现，超时失败 |
+| `verify` | `texts`, `timeoutMs` | 终点断言，同 waitfor 实现 |
+| `tap` | `text`（锚点）和/或 `x/y`（坐标兜底） | 先查树定位锚点（精确优先，其次最深、其次面积最小），找不到退回坐标 |
+| `swipe` | `x1,y1,x2,y2`, 可选 `durationMs` | 滑动 |
+| `type` | `text` | 输入文字 |
+| `key` | `key` | 按键 |
+| `gate` | `okTexts`, `captchaTexts`, `timeoutMs` | 人工步：命中 okTexts 跳过，命中 captchaTexts 暂停 |
+| `close` | — | 关会话屏 |
+
+回放：
+
+```sh
+# 配方先同步到手机 /data/local/tmp/mikaop/recipes/（recipes/run.py 自动做）
+mikaop recipe run <配方文件名>.json          # 从第 1 步
+mikaop recipe run <配方文件名>.json 6        # gate 暂停后从第 6 步续跑
+mikaop recipe status
+```
+
+退出码：0 成功；1 某步失败（停步、截图存证、虚拟屏保留现场）；
+42 gate 暂停（处理完用起始步续跑，接管原虚拟屏）；
+2 配方或续跑状态错误；3 通道或守护进程错误（电脑侧回放器）。
+逐步日志、失败截图、续跑状态都在 `/data/local/tmp/mikaop/` 下
+（`recipe-logs/`、`recipe-failures/`、`recipe-state.json`）。
+
+录制：`record start` 后在虚拟屏把流程做一遍，`record stop` 草稿落
+`record-draft.json`。只记经过守护进程的动作，主屏 adbd 动作不入账。
+草稿转正式配方要补等待条件、gate、verify，并把不稳定锚点换成稳定标签——
+这步由 Muse 按技能包做，不用用户手动改。
+
+## 超级岛上报
+
+岛是 HyperOS 的焦点通知，其他品牌没有，操控功能不受影响。
+守护进程和岛在应用侧固定联动，调用方一般不用管：
+
+- 守护进程启动自动上岛，`stop` 自动收岛。光圈默认不开，
+  `phone.sh up` 会显式开（`island step ... glow on`）。
+- 语义步骤是粘性的：`--step` 或 `island step` 设定后保持不变，
+  显示在小岛摄像头挖孔右侧和大岛标题。
+- 每个动作命令执行前自动上报动作状态（正在点击/滑动/输入/截图等，
+  带应用名后缀），小岛文字位临时顶替为短标：最长 8 字自截断、
+  至少显示 1.2 秒、动作结束后 2.5 秒安静期切回语义。
+  tap 短标带所点控件文字，launch 短标带应用名。
+- 主屏动作不经守护进程，岛感知不到。主屏操作时手动包脉冲：
+  动作前 `pulse tap 签到`、动作后 `pulse tap 签到 end`，
+  短标拼成「点击签到」。目标只对 tap/launch 生效。
+
+岛的布局、文案和时长参数都可能变，别依赖具体文字做判断。
+
+## 语音播报 play
+
+```sh
+phone.sh play /data/local/tmp/voice.wav
+# {"ok":true,"played":"...","durationMs":3264,"childExit":0}
+```
+
+- 只支持 PCM16 WAV。调用方负责转换并推到手机 `/data/local/tmp/`（644），
+  例如 `ffmpeg -i in.mp3 -ar 44100 -ac 1 -c:a pcm_s16le voice.wav`。
+  MediaPlayer 路线在 shell 身份下走不通，所以是 AudioTrack 直播 PCM。
+- 守护进程 fork 子进程播放并等其退出，子进程出问题不影响守护进程。
+- 音频走媒体路由：连蓝牙耳机走耳机，没连走扬声器。
+  「只在戴耳机时播」的判断由调用方做（查
+  `dumpsys bluetooth_manager` 的 A2DP Connected count > 0），
+  `play` 本身不判断、照播。
+
+## 无障碍自愈
+
+读树依赖无障碍组件
+`com.an.tartop/com.wangzan101.mika.a11y.MikaAccessibilityService`
+在 user 0 的 `enabled_accessibility_services` 里。覆盖安装 APK
+偶尔会把它清掉，所以开场先自愈：`phone.sh up` 已内置，
+自己接的话照这个逻辑——读现有值，缺挞控组件才追加写回，
+不覆盖别人已启用的服务；`accessibility_enabled` 不是 1 才置 1。
+`settings` 命令必须带 `--user 0`，不带会写到别的用户上下文。
+
+```sh
+C="com.an.tartop/com.wangzan101.mika.a11y.MikaAccessibilityService"
+V=$(settings get --user 0 secure enabled_accessibility_services)
+case ":$V:" in *":$C:"*) ;; *)
+  if [ -z "$V" ] || [ "$V" = "null" ]; then
+    settings put --user 0 secure enabled_accessibility_services "$C"
+  else
+    settings put --user 0 secure enabled_accessibility_services "$V:$C"
+  fi ;;
+esac
+settings put --user 0 secure accessibility_enabled 1
+```
+
+## 改代码入口
+
+工程是标准 Android 工程，构建需要 Android SDK 和 JDK 17：
+
+```sh
+./gradlew :app:assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+装完（尤其覆盖安装后）先跑无障碍自愈或 `phone.sh up` 复查组件，
+再验 `ping` 返回 `"ok":true`。
+
+主要代码位置（包名 `com.wangzan101.mika`，应用包名 `com.an.tartop`）：
+
+| 位置 | 内容 |
+|---|---|
+| `app/src/main/java/com/wangzan101/mika/cap/phone/shell/MikaCtl.kt` | 守护进程命令协议实现，改命令从这里进 |
+| `app/src/main/java/com/wangzan101/mika/cap/phone/display/` | 虚拟屏（AgentDisplay 等） |
+| `app/src/main/java/com/wangzan101/mika/cap/phone/a11y/` | 读树、注入、输入 |
+| `app/src/main/java/com/wangzan101/mika/a11y/` | 无障碍服务本体 |
+| `app/src/main/java/com/wangzan101/mika/capsule/` | 超级岛 |
+| `tools/phone.sh`、`tools/tree-compact.py` | 电脑侧入口 |
+| `recipes/run.py` | 电脑侧回放器（同步配方、触发、收日志） |
+| `skill/tartop-phone-control/` | 给 Muse 的技能包，改流程规矩改这里 |
+
+加新命令的路子：在 `MikaCtl.kt` 加命令处理，返回单行 JSON；
+需要电脑侧入口就在 `tools/phone.sh` 加透传；流程层面的规矩写进技能包，
+不要只写在代码注释里。
+
+## 已知限制与未验证项
+
+- 只在小米 17 / HyperOS 4（Android 17）实测。其他机型、其他系统版本未验证。
+- 岛是 HyperOS 专属；其他品牌无岛，降级表现未验证。
+- 无线调试配对全流程、USB 直连、悬浮窗首次授权路径，
+  脚本按 adb 标准命令写的，未完整实测。
+- 配方录制只覆盖虚拟屏动作；主屏动作不入账，也不能进配方。
+- 输入注入只支持虚拟屏；主屏靠 adbd `input` + `pulse`。
+- 守护进程回放配方期间是同步闭环，其他命令排队等它跑完。
+- 不一定需要 root，但要先有一条云端到手机的通道（现在只有常开
+  电脑中继 + Tailscale 一条；手机 Tailscale 直连因 VPN 槽位被
+  代理占着，国内用户用不了；Cloudflare Tunnel 出站路线还没做），通道末端那台
+  机器再经 USB 或无线调试连 adb，
+  读树要无障碍权限，小窗预览要悬浮窗权限。纯手机端自助启用没做。
+  无电脑路线要三层齐了才成立：通道（CF Tunnel 出站）、手机上的
+  执行端点（接请求执行命令，过渡可用 Termux 里的 sshd，产品形态
+  内置命令桥）、shell 身份（无线调试配对拿，类似 Shizuku）。
+  只通隧道、没有后两层，云端请求到了手机也没人接。
+- App 没有行为日志，也没有重复序列自动提示。主动学配方的判断在 Muse 一侧，靠技能包。

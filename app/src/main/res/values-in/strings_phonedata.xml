@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_data_group">Data ponsel</string>
+    <string name="phone_data_grant">Beri semua sekaligus</string>
+    <string name="phone_data_grant_sub">%1$d dari %2$d grup data siap</string>
+    <string name="phone_data_grant_done">Semua diberikan</string>
+    <string name="phone_data_grant_missing">Belum diberikan: %1$s</string>
+    <string name="phone_data_footer">Mika dapat membaca dan mengubah SMS, log panggilan, kontak, kalender, kesehatan, file, lokasi, penggunaan, dan setelan secara langsung. Asisten bawaan memberi izin sekali; tanpa izin itu Mika tetap bekerja lewat layar aplikasi.</string>
+</resources>

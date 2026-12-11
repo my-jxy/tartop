@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_data_group">手机数据</string>
+    <string name="phone_data_grant">一键全部授权</string>
+    <string name="phone_data_grant_sub">%2$d 组数据里 %1$d 组已就绪</string>
+    <string name="phone_data_grant_done">已全部授权</string>
+    <string name="phone_data_grant_missing">没授上:%1$s</string>
+    <string name="phone_data_footer">让 Mika 直接读写短信、通话记录、联系人、日历、健康、文件、位置、使用时长和系统设置。权限由内置助手一次授好;没有这些权限时 Mika 照样经各 App 的界面去做。</string>
+</resources>

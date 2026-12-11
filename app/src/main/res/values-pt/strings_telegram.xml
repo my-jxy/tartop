@@ -1,0 +1,72 @@
+<resources>
+    <string name="telegram_title">Telegram</string>
+    <string name="telegram_intro">Envie tarefas para a Mika em um chat privado do Telegram usando seu próprio bot pessoal, sem servidor intermediário.</string>
+
+    <string name="telegram_status_connected">Conectado</string>
+    <string name="telegram_status_connecting">Conectando</string>
+    <string name="telegram_status_paused">Pausado</string>
+    <string name="telegram_status_failed">Erro</string>
+    <string name="telegram_status_rebind">Parear novamente</string>
+    <string name="telegram_status_disconnected">Não pareado</string>
+
+    <string name="telegram_state_connected">Bot do Telegram ativo</string>
+    <string name="telegram_state_connecting">Conectando ao Telegram…</string>
+    <string name="telegram_state_connecting_sub">Aguardando mensagens</string>
+    <string name="telegram_state_paused">Telegram pausado</string>
+    <string name="telegram_state_paused_sub">Ative Receber mensagens do Telegram para retomar</string>
+    <string name="telegram_state_failed">Erro de conexão</string>
+    <string name="telegram_state_unbound">Ainda não pareado</string>
+    <string name="telegram_state_unbound_sub">Crie um bot com @BotFather e pareie sua conta abaixo</string>
+
+    <string name="telegram_setup_guide_label">Configuração rápida</string>
+    <string name="telegram_setup_guide_note">Cada usuário usa seu próprio bot privado para que as mensagens nunca passem por um servidor compartilhado.</string>
+    <string name="telegram_step1_title">1. Crie um bot com @BotFather</string>
+    <string name="telegram_step1_sub">Abra @BotFather no Telegram, envie /newbot e siga os dois passos</string>
+    <string name="telegram_open_botfather">Abrir</string>
+    <string name="telegram_step2_title">2. Copie o token HTTP API</string>
+    <string name="telegram_step2_sub">Cole abaixo e toque em Verificar e parear para vincular com um toque ou QR</string>
+
+    <string name="telegram_token_label">Token do bot</string>
+    <string name="telegram_bot_token">Token API</string>
+    <string name="telegram_paste">Colar</string>
+    <string name="telegram_token_privacy_note">Seu token é criptografado no dispositivo com Android Keystore e enviado apenas diretamente para api.telegram.org.</string>
+    <string name="telegram_verify_and_pair">Verificar e parear</string>
+    <string name="telegram_verifying">Verificando bot…</string>
+    <string name="telegram_token_invalid">Isso não parece um token válido do Telegram (esperado: 123456789:ABC…)</string>
+    <string name="telegram_verify_failed">Não foi possível verificar o token. Verifique sua rede e o token.</string>
+
+    <string name="telegram_pair_step2_label">Parear sua conta do Telegram</string>
+    <string name="telegram_pair_qr_hint">Toque em Abrir no Telegram abaixo (ou escaneie este QR em outro dispositivo) e toque em Start para travar o bot na sua conta.</string>
+    <string name="telegram_open_in_telegram">Abrir no Telegram</string>
+    <string name="telegram_copy_pair_link">Copiar link</string>
+    <string name="telegram_pair_failed">Falha ou tempo esgotado ao parear. Tente novamente.</string>
+    <string name="telegram_pair_welcome">Conectado à Mika! Envie qualquer tarefa, pergunta ou imagem aqui.</string>
+
+    <string name="telegram_connection">Conexão</string>
+    <string name="telegram_receive">Receber mensagens do Telegram</string>
+    <string name="telegram_allow_unlock">Permitir desbloqueio remoto</string>
+    <string name="telegram_allow_unlock_sub">Desativado por padrão. Permite que tarefas do seu chat privado do Telegram acordem e desbloqueiem a tela com a credencial salva.</string>
+    <string name="telegram_allow_unlock_foot">Salve um PIN ou senha de tela em %1$s › %2$s › %3$s antes de ativar o desbloqueio remoto.</string>
+    <string name="telegram_bot_label">Bot</string>
+    <string name="telegram_owner_label">Dono pareado</string>
+    <string name="telegram_test_send">Enviar teste</string>
+    <string name="telegram_open_bot_chat">Abrir chat</string>
+    <string name="telegram_test_message">Olá da Mika! O envio pelo Telegram está funcionando.</string>
+    <string name="telegram_test_ok">Mensagem de teste enviada para o Telegram</string>
+    <string name="telegram_unbind">Desvincular bot</string>
+    <string name="telegram_unbind_confirm">Remover o token salvo e desvincular sua conta do Telegram? Você pode parear novamente quando quiser.</string>
+    <string name="telegram_action_failed">Não foi possível atualizar as configurações do Telegram</string>
+
+    <string name="telegram_capabilities">Recursos</string>
+    <string name="telegram_supported">Suportado</string>
+    <string name="telegram_cap_text">Tarefas de texto e respostas</string>
+    <string name="telegram_cap_images">Enviar e receber imagens</string>
+    <string name="telegram_cap_long_replies">Dividir respostas longas (4096+ caracteres)</string>
+    <string name="telegram_cap_phone">Automação do celular e desbloqueio remoto</string>
+    <string name="telegram_footer">Apenas mensagens privadas 1 a 1 do seu ID de usuário pareado são aceitas; grupos e outros usuários são ignorados.</string>
+
+    <string name="telegram_notif_title">Mika Telegram ativo</string>
+    <string name="telegram_notif_body">Ouvindo comandos privados da sua conta pareada do Telegram</string>
+    <string name="telegram_turn_off">Desativar</string>
+    <string name="telegram_image_receive_failed">Não foi possível receber as imagens. Nenhuma tarefa foi iniciada; reenvie menos imagens ou menores.</string>
+</resources>

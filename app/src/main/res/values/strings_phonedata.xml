@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_data_group">Phone data</string>
+    <string name="phone_data_grant">Grant all at once</string>
+    <string name="phone_data_grant_sub">%1$d of %2$d data groups ready</string>
+    <string name="phone_data_grant_done">All granted</string>
+    <string name="phone_data_grant_missing">Not granted: %1$s</string>
+    <string name="phone_data_footer">Lets Mika read and change SMS, call log, contacts, calendar, health, files, location, usage and settings directly. The built-in helper grants the permissions once; without them Mika still works through the apps\' screens.</string>
+</resources>
