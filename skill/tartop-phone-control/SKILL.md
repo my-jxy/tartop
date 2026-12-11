@@ -63,7 +63,8 @@ description: 用挞控（com.an.tartop）操控安卓手机：虚拟屏优先、
    「随便」误当多闪 my.maya.android）。不用截图确认身份——不认识的应用
    看了也认不出，确认做在启动前。确认完把映射补进映射表。
 2. **默认虚拟屏，不打扰主屏。**[通用] 模式标记 mode.txt（virtual|real，
-   缺省 virtual，路径见「首次启用」），操作前先读；用户明确说用主屏才动
+   缺省 virtual，路径见「首次启用」；shell 一般读不到，读不到按缺省走）；
+   用户明确说用主屏才动
    主屏。用户在用手机时绝不擅自 UI 自动化。
 3. **定位树优先。**[通用] 先读控件树，树空、树不可用或页面不给真树
    （如 WebView 旧快照）时才看瘦身截图靠视觉定位。判断方法见异常清单。
@@ -75,7 +76,9 @@ description: 用挞控（com.an.tartop）操控安卓手机：虚拟屏优先、
    收尾收岛；光圈只在操控手机时开。守护进程启停时岛自动上/收、每个动作
    自动报状态；主屏动作不经守护进程，必须用 pulse 前后包住（见标准流程）。
 7. **收尾欠账必还。** 关小窗、关虚拟屏、停守护进程、模式切回 virtual、
-   收岛、关 adbd。任务被中途停掉同样欠收尾，谁停谁核完。
+   收岛。任务被中途停掉同样欠收尾，谁停谁核完。（「关 adbd」是本机
+   通道的事；通用版 phone.sh down 只停守护进程，默认不断 adb，
+   要断开加 --disconnect。）
 8. **验证码分两类。** 登录/身份类一次性码走受保护通道、由用户本人或
    批准卡处理；已委派例行任务里的应用内点选验证码按该任务既往先例
    直接过（配方里用 gate 人工步承接），不一律停下上报。
@@ -245,7 +248,9 @@ uiautomator 同理在 root 上下文静默失败。
    （电脑中继是用户电脑，USB 自动识别/无线调试 pair+connect 都在
    那台机器上发生）。
 6. **模式标记**：`/data/data/com.an.tartop/files/mode.txt`，内容
-   `virtual` 或 `real`，缺省按 virtual。操作前先读，收尾切回 virtual。
+   `virtual` 或 `real`，缺省按 virtual，只影响岛显示文案。应用私有
+   目录 shell 一般读写不了（本机 root 通道能读）；读不到就按缺省
+   virtual 走流程约定，别把「先读 mode」当硬门槛卡住。
 
 ## 标准流程
 
@@ -265,8 +270,9 @@ uiautomator 同理在 root 上下文静默失败。
    tap/swipe/type 不支持 display 0，手势走 adbd `input`，且必须脉冲
    包住才翻岛：`pulse tap 目标` → `adb shell input tap x y` →
    `pulse tap 目标 end`。截图坐标换算：小图坐标 ×(orig/小图) = 原始坐标。
-5. **收尾**：关虚拟屏、停守护进程、mode 切回 virtual、收岛、关 adbd
-   （本机 `phone.sh down` 一步做完），核对 adbd 端口归 0。
+5. **收尾**：关虚拟屏、停守护进程、收岛（本机 `phone.sh down` 一步
+   做完并关 adbd 通道，核对 adbd 端口归 0；通用版 down 默认不断 adb，
+   要断开加 `--disconnect`）。
 
 ## 命令速查
 
@@ -279,7 +285,11 @@ $PS shot <displayId>     # 瘦身截图（0=主屏）
 $PS tree <displayId>     # 控件树紧凑文本
 $PS step '语义'          # 换岛语义步骤
 $PS pulse <动作> [目标] [end]   # 主屏动作脉冲
-$PS down                 # 收尾
+$PS type <id> 文字       # 输入（自动转 Base64；直调守护进程才需自己转）
+$PS waitfor <id> 8000 目标文字  # 等文字出现（自动转）
+$PS recipe run <配方>    # 设备侧回放（同步走 recipes/run.py）
+$PS record start         # 录制草稿（stop/status 同理）
+$PS down                 # 收尾（默认不断 adb，--disconnect 才断）
 ```
 
 直调守护进程（open/launch/tap/swipe/type/key/waitfor/record/recipe/close）：

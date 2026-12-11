@@ -11,7 +11,11 @@
 #   phone.sh launch <id> <包名>     在虚拟屏启动应用
 #   phone.sh tree <id> [--step '步骤']   读控件树（紧凑文本，定位树优先）
 #   phone.sh shot <id> [宽] [质量] [--step '步骤']  瘦身截图（0=主屏）
-#   phone.sh tap <id> <x> <y>       虚拟屏点按（swipe/type/key 同理透传）
+#   phone.sh tap <id> <x> <y>       虚拟屏点按（swipe/key 同理透传）
+#   phone.sh type <id> <文字...>    输入文字（自动转 Base64，不用自己转）
+#   phone.sh waitfor <id> <超时ms> <目标文字...>  等任一文字出现（自动转）
+#   phone.sh recipe run <配方文件> [起始步] | recipe status   设备侧回放
+#   phone.sh record start|stop|status   录制动作草稿
 #   phone.sh step '步骤文字'        换岛语义步骤（≤9 字）
 #   phone.sh pulse <动作> [目标] [end]   主屏动作脉冲（主屏注入前后包住）
 #   phone.sh play <手机上音频路径>  语音播报（文件放 /data/local/tmp/）
@@ -125,6 +129,9 @@ case "${1:-}" in
     OUT="$(mika "shotjpg $ID $W $Q$EXTRA")"
     echo "$OUT" | grep -q '"ok":true' || { echo "${OUT:-shotjpg 无输出（守护进程没在跑？先 phone.sh up）}"; exit 1; }
     LOCAL="/tmp/phone-shot-$ID.jpg"
+    if echo "$OUT" | grep -q '"unchanged":true' && [ -s "$LOCAL" ]; then
+      echo "$OUT"; echo "local: $LOCAL（画面未变，未重新拉图）"; exit 0
+    fi
     fetch "/data/local/tmp/mikaop/shot-$ID.jpg" "$LOCAL" raw
     WANT="$(echo "$OUT" | grep -o '"bytes":[0-9]*' | grep -o '[0-9]*')"
     if [ -n "$WANT" ] && [ "$(stat -c%s "$LOCAL" 2>/dev/null || stat -f%z "$LOCAL" 2>/dev/null || echo 0)" != "$WANT" ]; then
@@ -173,7 +180,28 @@ case "${1:-}" in
     echo "${OUT:-play 无输出（守护进程没在跑？先 phone.sh up）}"
     echo "$OUT" | grep -q '"ok":true'
     ;;
-  open|close|closeall|launch|tap|swipe|type|key|waitfor)
+  type)
+    ID="${2:?需要 displayId}"; shift 2
+    [ $# -ge 1 ] || { echo "需要输入的文字" >&2; exit 2; }
+    B64="$(printf %s "$*" | base64 -w0 2>/dev/null || printf %s "$*" | base64)"
+    OUT="$(mika "type $ID $B64")"
+    echo "${OUT:-无输出（守护进程没在跑？先 phone.sh up）}"
+    echo "$OUT" | grep -q '"ok":true'
+    ;;
+  waitfor)
+    ID="${2:?需要 displayId}"
+    if [ -n "${3:-}" ] && [ -n "${4:-}" ] && ! printf %s "$3" | grep -q '^[0-9][0-9]*$' && printf %s "$4" | grep -q '^[0-9][0-9]*$'; then
+      OUT="$(mika "$*")"  # 旧式：waitfor <id> <Base64> <超时ms> 原样透传
+    else
+      TIMEOUT="${3:?需要超时毫秒}"; shift 3
+      [ $# -ge 1 ] || { echo "需要目标文字" >&2; exit 2; }
+      B64="$(python3 -c 'import base64,json,sys; print(base64.b64encode(json.dumps(sys.argv[1:],ensure_ascii=False).encode()).decode())' "$@")"
+      OUT="$(mika "waitfor $ID $B64 $TIMEOUT")"
+    fi
+    echo "${OUT:-无输出（守护进程没在跑？先 phone.sh up）}"
+    echo "$OUT" | grep -q '"ok":true'
+    ;;
+  open|close|closeall|launch|tap|swipe|key|recipe|record)
     # 守护进程命令透传：open / launch <id> <包名> / tap <id> <x> <y> 等，参数见 docs/INTERFACE.md
     OUT="$(mika "$*")"
     echo "${OUT:-无输出（守护进程没在跑？先 phone.sh up）}"
@@ -194,7 +222,7 @@ case "${1:-}" in
     fi
     ;;
   *)
-    echo "usage: phone.sh pair <地址:端口> <配对码> | connect <地址:端口> | status | up '岛文字' | open | launch <id> <包名> | tree <id> | shot <id> | tap <id> <x> <y> | step '步骤' | pulse <动作> [目标] [end] | play <路径> | close <id> | down [--disconnect]" >&2
+    echo "usage: phone.sh pair <地址:端口> <配对码> | connect <地址:端口> | status | up '岛文字' | open | launch <id> <包名> | tree <id> | shot <id> | tap <id> <x> <y> | type <id> <文字> | waitfor <id> <超时ms> <文字...> | recipe run <配方> | record start|stop|status | step '步骤' | pulse <动作> [目标] [end] | play <路径> | close <id> | down [--disconnect]" >&2
     exit 2
     ;;
 esac

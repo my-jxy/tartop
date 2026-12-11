@@ -90,8 +90,10 @@ mikaop ping    # {"ok":true,"pid":12345,"displays":[]}
 几个命令的细节：
 
 - `launch` 的 `code`：0=已启动；1=用户正在主屏用这个应用，不启动、
-  不打扰主屏（这是保护，不是故障）；2=没有可启动的入口；
-  4=本想冷启动但它在别的屏有任务，改为普通启动；其余=出错。
+  不打扰主屏（这是保护，不是故障）；2=没有可启动的入口；3=启动出错；
+  4=本想冷启动但它在别的屏有任务，改为普通启动；
+  7=应用还开在另一块虚拟屏上给别的任务用；8=该用户副本不允许；
+  其余=出错。配方 launch 步只认 0/4 为成功。
 - `tree` 的 JSON 顶层是 `windows[]`，每窗带
   `display_id/id/type/title/bounds/active/focused`，`root` 是控件树，
   节点含 `package/class/resource_id/text/description/password/bounds/
@@ -123,6 +125,14 @@ mikaop ping    # {"ok":true,"pid":12345,"displays":[]}
 状态与日志：`status.json`（pid + 屏列表）、`daemon.log`、`daemon.out`，
 都在 `/data/local/tmp/mikaop/`。
 
+模式标记 `mode.txt`（内容 `virtual`/`real`，缺省 virtual）在挞控应用
+私有目录 `/data/data/com.an.tartop/files/`，由岛上的模式切换按钮读写，
+只影响岛的显示文案（后台模式/真屏接管中），不改变守护进程行为。
+应用私有目录 adbd shell 一般读不了也写不进（SELinux），所以通用版
+`phone.sh` 不读它、down 也不靠写它收尾；有 root 的环境才能直接读写。
+默认虚拟屏靠的是流程约定（开虚拟屏干活、主屏只在用户明确要求时动），
+不是这个文件在把关。
+
 ## phone.sh 通用版接口
 
 `tools/phone.sh` 是给新用户的电脑侧入口，在通道末端能碰到手机的
@@ -141,11 +151,15 @@ USB 插线自动识别唯一设备；无线调试先 `pair` 再 `connect`
 | `launch <id> <包名>` | 虚拟屏启动应用（透传） |
 | `tree <id> [--step '步骤']` | 读树，打印紧凑文本（只留文字/可点节点+中心坐标），全量 JSON 落本地 `/tmp/phone-tree-<id>.json` |
 | `shot <id> [宽] [质量] [--step '步骤']` | 瘦身截图拉回本地 `/tmp/phone-shot-<id>.jpg`，0=主屏 |
-| `tap/swipe/type/key/waitfor ...` | 透传守护进程，参数同上表 |
+| `tap/swipe/key ...` | 透传守护进程，参数同上表 |
+| `type <id> <文字...>` | 输入文字，脚本自动转 Base64（直调守护进程才需自己转） |
+| `waitfor <id> <超时ms> <目标文字...>` | 等任一文字出现，脚本自动组 JSON 数组转 Base64；旧式 `waitfor <id> <Base64> <超时ms>` 也认 |
+| `recipe run <配方文件> [起始步]` / `recipe status` | 设备侧回放（配方须已同步到手机，同步走 `recipes/run.py`） |
+| `record start\|stop\|status` | 录制动作草稿 |
 | `step '步骤文字'` | 换岛语义步骤，建议 ≤9 字 |
 | `pulse <动作> [目标] [end]` | 主屏动作脉冲 |
 | `play <手机上音频路径>` | 语音播报 |
-| `down [--disconnect]` | 收尾：关虚拟屏 → 停守护进程（自动收岛）→ 模式切回 virtual |
+| `down [--disconnect]` | 收尾：关虚拟屏 → 停守护进程（自动收岛）。默认不断 adb（下次 up 更快），`--disconnect` 才断开并忘掉记住的地址 |
 
 `tree` 的紧凑文本由同目录 `tools/tree-compact.py` 生成；
 要原始 JSON 直接读 `/tmp/phone-tree-<id>.json`，别改脚本输出口径。
