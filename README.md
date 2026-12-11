@@ -12,10 +12,10 @@
 
 ## 通道：云端怎么够到手机
 
-Muse 在云端，手机在局域网和 NAT 后面，先通通道再谈 adb。下面几条任选，通了技能包就按「通道已通」往下走。底线：不要把裸 adb 暴露到公网。
+Muse 在云端，手机在局域网和 NAT 后面，先通通道再谈 adb。本节只提供思路清单，不做分步操作说明，具体实现自己摸索或让自己的 Muse 研究；标「已实测」的是作者实测过的，其余是思路。几条思路平级，不分先后。底线：不要把裸 adb 暴露到公网。
 
 - **root 同款（已实测）**：手机 root 装 TailMate（Native TUN，不占 VPN 槽位）进 tailnet，VD-dropbear 开 SSH，云端转发 adb。适合有 root、能装 KernelSU 模块的人。
-- **常开电脑中继（推荐，没 root）**：电脑装 Tailscale、开 SSH、装 adb，手机 USB 或无线调试连电脑；Muse 内置 Tailscale 出批准链接，你用自己账号批准名为 `muse` 的设备，之后 Muse SSH 到电脑跑 `tools/phone.sh`。`phone.sh` 已真机验证；无线调试配对、USB 直连、其他机型未验证。Windows 中继同理（OpenSSH 服务器 + platform-tools，`phone.sh` 在 WSL/Git Bash 跑），未实测。
+- **常开电脑中继（没 root）**：电脑装 Tailscale、开 SSH、装 adb，手机 USB 或无线调试连电脑；Muse 内置 Tailscale 出批准链接，你用自己账号批准名为 `muse` 的设备，之后 Muse SSH 到电脑跑 `tools/phone.sh`。`phone.sh` 已真机验证；无线调试配对、USB 直连、其他机型未验证。Windows 中继同理（OpenSSH 服务器 + platform-tools，`phone.sh` 在 WSL/Git Bash 跑），未实测。
 - **手机装 Tailscale 直连**：国内不成立，代理 VPN 已占唯一 VPN 槽位；不用代理 VPN 的可试，未实测。
 - **Cloudflare Tunnel 出站（还没做）**：手机跑 cloudflared 出站，Muse 经 CF 访问，不占 VPN 槽位、不要 root。需三层齐：通道、执行端点（过渡 Termux sshd，产品形态内置命令桥）、无线调试配对拿 shell 身份；只转发命令口加 Access 鉴权，命名隧道要 CF 域名。
 - **自有公网服务器中继（理论可行，未实测）**：手机出站连服务器保长连接，Muse 经自定义连接器连服务器转发；不用 Tailscale、不占 VPN 槽位、不要 root，执行端靠无线调试配对。保活、重连、鉴权自己做，只转发命令口。
