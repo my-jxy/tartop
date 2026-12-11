@@ -203,7 +203,19 @@ case "${1:-}" in
     echo "${OUT:-无输出（守护进程没在跑？先 phone.sh up）}"
     echo "$OUT" | grep -q '"ok":true'
     ;;
-  open|close|closeall|launch|tap|swipe|key|recipe|record)
+  launch)
+    # 虚拟屏静音启动：id!=0 时启动前按包 AppOps PLAY_AUDIO=ignore，只静音
+    # 该应用，不动系统媒体音量、不影响主屏听歌；记账，down 时恢复 allow。
+    if [ "${2:-0}" != "0" ] && [ -n "${3:-}" ]; then
+      need_serial
+      "$ADB" -s "$SER" shell "cmd appops set $3 PLAY_AUDIO ignore" >/dev/null 2>&1 \
+        && echo "$3" >> "$STATE_DIR/muted-pkgs"
+    fi
+    OUT="$(mika "$*")"
+    echo "${OUT:-无输出（守护进程没在跑？先 phone.sh up）}"
+    echo "$OUT" | grep -q '"ok":true'
+    ;;
+  open|close|closeall|tap|swipe|key|recipe|record)
     # 守护进程命令透传：open / launch <id> <包名> / tap <id> <x> <y> 等，参数见 docs/INTERFACE.md
     OUT="$(mika "$*")"
     echo "${OUT:-无输出（守护进程没在跑？先 phone.sh up）}"
@@ -211,6 +223,12 @@ case "${1:-}" in
     ;;
   down)
     need_serial
+    if [ -f "$STATE_DIR/muted-pkgs" ]; then
+      sort -u "$STATE_DIR/muted-pkgs" | while read -r pkg; do
+        [ -n "$pkg" ] && "$ADB" -s "$SER" shell "cmd appops set $pkg PLAY_AUDIO allow" >/dev/null 2>&1
+      done
+      rm -f "$STATE_DIR/muted-pkgs"
+    fi
     mika closeall >/dev/null 2>&1
     mika stop >/dev/null 2>&1
     # mode 切回 virtual：mode.txt 在应用私有目录，有 root（adb root 或 su）写得进就生效；
