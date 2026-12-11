@@ -149,19 +149,23 @@ public class IslandService extends Service {
         // (带了才换,空串=清空);glow 只在 extra 存在时才改——守护进程的动作状态
         // 刷新不带 glow,不许把光圈冲掉;island.sh 的 show/show-glow 都显式带 glow。
         if (intent != null && intent.hasExtra("text")) {
-            String t = intent.getStringExtra("text");
-            if (t != null && !t.isEmpty()) lastText = t;
+            String t = sanitize(intent.getStringExtra("text"), 12);
+            if (t != null) lastText = t;
         }
         if (intent != null && intent.hasExtra("status")) {
-            String s = intent.getStringExtra("status");
-            lastStatus = (s == null || s.isEmpty()) ? null : s;
+            String raw = intent.getStringExtra("status");
+            // 空串=清空;JSON/超长等不合规直接忽略,保留上次状态
+            if (raw != null && raw.isEmpty()) lastStatus = null;
+            else { String s2 = sanitize(raw, 20); if (s2 != null) lastStatus = s2; }
         }
         // short=动作短标顶替脉冲(空串=立即清掉顶替);shortfinal=true 表示
         // 动作结束:自此刻起进入安静期(SHORT_QUIET_MS),且总可见时长不
         // 短于 SHORT_MIN_MS 才回切;开始脉冲只点亮并挂 30 秒安全回切,
         // 执行期间短标常驻,等结束脉冲收尾
         if (intent != null && intent.hasExtra("short")) {
-            String sh = intent.getStringExtra("short");
+            String shRaw = intent.getStringExtra("short");
+            String sh = (shRaw != null && shRaw.isEmpty()) ? "" : sanitize(shRaw, 10);
+            if (sh == null) sh = lastShort; // 不合规短标忽略,保持现状
             if (sh == null || sh.isEmpty()) {
                 lastShort = null;
                 shortUntil = 0L;
@@ -191,6 +195,20 @@ public class IslandService extends Service {
         // 手动岛(自动联动已按用户指示撤销):SHOW 即亮,光圈只看 glow 开关
         if (glowEnabled) { showOrUpdate(lastText); } else { removeGlow(); }
         return START_NOT_STICKY;
+    }
+
+    /**
+     * 岛文字校验(2026-12-11):语义/状态/短标只收人话短句。
+     * JSON 形态({/[ 开头或含 "action": 等键值痕迹)、含花括号、超长一律拒绝
+     * (返回 null,调用方保留上次),防调用方把动作 JSON 当步骤文字上岛。
+     */
+    static String sanitize(String raw, int maxLen) {
+        if (raw == null) return null;
+        String t = raw.trim();
+        if (t.isEmpty() || t.length() > maxLen) return null;
+        if (t.startsWith("{") || t.startsWith("[") || t.contains("{") || t.contains("}")
+                || t.contains("\"action\"") || t.contains("\":\"")) return null;
+        return t;
     }
 
     /** 岛图标:定版头像(2026-12-10 用户定版的 3D 黏土形象),所有出图位统一用它。 */
@@ -315,7 +333,7 @@ public class IslandService extends Service {
             .setSmallIcon(islandPic())
             .setLargeIcon(islandPic())
             .setContentTitle("\uD83C\uDF65 " + text)
-            .setContentText(statusLine())
+            .setContentText(actionLine() + " · " + (MODE_REAL.equals(readMode()) ? "真屏接管中" : "后台模式"))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
@@ -337,61 +355,10 @@ public class IslandService extends Service {
             } catch (Exception ignored) {}
         }
 
-        // HyperOS focus notification, protocol v3 (per HyperIsland ToolKit models):
-        // 2026-12-10 布局定版(用户看图亲定「语义在左、动作在右」):大岛左=语义
-        // 步骤标题,右侧 imageTextInfoRight=实时动作状态,随守护进程动作同步刷新;
-        // 模式信息留在通知副行 statusLine(小兔挞操作中 · 后台模式/真屏接管中);
-        // 头像在展开卡里由 setLargeIcon 原色渲染(卡片右侧),小岛为孔左头像+
-        // 孔右语义——小岛双文字位经四组字段组合实测不渲染,结论见构建报告
-        // 第 10 节;highlightColor 粉 #F472A0。小岛孔右文字位另有分时复用:
-        // 动作短标有效期内顶替语义(smallIslandText),大岛恒用语义标题。
-        // 实证(第 11 节):本机小岛孔右视觉渲染的是 ticker 字段而非
-        // smallIslandArea 的 title,故 ticker 与小岛 title 同用 small。
-        try {
-            String safe = text.replace("\"", "'").replace("\\", "");
-            String action = actionLine().replace("\"", "'").replace("\\", "");
-            String small = smallIslandText().replace("\"", "'").replace("\\", "");
-            // 小岛不下发 b 区:含 pic 键对齐在内的四组字段组合实测都不渲染
-            // (见 rename-build-report 第 10 节),不留无效字段。
-            String title = "\uD83C\uDF65 " + safe;
-            String json = "{\"param_v2\":{"
-                + "\"protocol\":3,\"business\":\"muse_island\",\"updatable\":true,"
-                + "\"ticker\":\"" + small + "\","
-                + "\"enableFloat\":true,\"islandFirstFloat\":true,\"isShowNotification\":true,\"aodPic\":\"miui.focus.pic_pic_aod\","
-                + "\"param_island\":{\"islandProperty\":1,\"islandPriority\":2,\"highlightColor\":\"#F472A0\","
-                + "\"bigIslandArea\":{\"imageTextInfoLeft\":{\"type\":1,"
-                + "\"picInfo\":{\"type\":1,\"pic\":\"pic_island\"},"
-                + "\"textInfo\":{\"title\":\"" + safe + "\",\"content\":\"" + action + "\"}},"
-                + "\"imageTextInfoRight\":{\"type\":2,"
-                + "\"textInfo\":{\"title\":\"" + action + "\"}}},"
-                + "\"smallIslandArea\":{\"imageTextInfoLeft\":{\"type\":1,"
-                + "\"picInfo\":{\"type\":1,\"pic\":\"pic_island\"},"
-                + "\"textInfo\":{\"title\":\"" + small + "\"}}}},"
-                + "\"baseInfo\":{\"type\":1,\"title\":\"" + title + "\",\"content\":\"" + action + "\"}}}";
-            // 岛图标与 pic 引用按 HyperIsland-ToolKit 的配方对齐(2026-12-10):
-            // PicInfo.pic 只写裸 key(如 pic_island),miui.focus.pics 包内 key 用
-            // 全名(miui.focus.pic_pic_island)。展开卡左侧的 pic 槽位在本机
-            // HyperOS 上恒按 alpha 剪影渲染(红图/位图/资源图标/pic 键两种写法
-            // 实测都一样),卡片里的原色头像改走 setLargeIcon(卡片右侧位);
-            // 小岛 pic 槽位原色渲染正常。Icon 本体用资源图标
-            // (createWithResource,工具包 HyperPicture 同款);通知小图标
-            // setSmallIcon 仍用位图(island-src 原版一致)。
-            Icon pic = Icon.createWithResource(this, R.drawable.island_avatar);
-            Bundle pics = new Bundle();
-            pics.putParcelable("miui.focus.pic_pic_island", pic);
-            pics.putParcelable("miui.focus.pic_pic_highlight", pic);
-            pics.putParcelable("miui.focus.pic_pic_ticker", pic);
-            pics.putParcelable("miui.focus.pic_pic_aod", pic);
-            Bundle focus = new Bundle();
-            focus.putString("miui.focus.param", json);
-            focus.putBundle("miui.focus.pic", pics);
-            focus.putBundle("miui.focus.pics", pics);
-            focus.putParcelable("miui.focus.pic_pic_island", pic);
-            focus.putParcelable("miui.focus.pic_pic_highlight", pic);
-            focus.putParcelable("miui.focus.pic_pic_ticker", pic);
-            focus.putParcelable("miui.focus.pic_pic_aod", pic);
-            b.addExtras(focus);
-        } catch (Exception ignored) {}
+        // 大岛走系统标准通知模板(2026-12-11 小柠檬定版):玻璃卡+挞子图标,
+        // 不再下发 HyperOS 焦点模板参数(miui.focus.*)——焦点模板的深色卡
+        // 不要了,玻璃效果正式化。小岛芯片由上方 Android 16 promoted
+        // ongoing + ShortCriticalText 承载,不受影响。
         // Island action buttons: toggle the floating preview window and the
         // virtual/real screen mode; both intents come back to this service.
         boolean floatOn = FloatWindowService.Companion.isEnabledPref(this);
