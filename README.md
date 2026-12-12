@@ -16,7 +16,8 @@ Muse 在云端，手机在局域网和 NAT 后面，云端够不着手机，先�
 
 - **root 同款（已实测）**：手机 root 装 TailMate（Native TUN，不占 VPN 槽位）进 tailnet，VD-dropbear 开 SSH，云端转发 adb。适合有 root、能装 KernelSU 模块的人。
 - **常开电脑中继（没 root）**：电脑装 Tailscale、开 SSH、装 adb，手机 USB 或无线调试连电脑；Muse 内置 Tailscale 出批准链接，你用自己账号批准名为 `muse` 的设备，之后 Muse SSH 到电脑跑 `tools/phone.sh`。`phone.sh` 已真机验证；无线调试配对、USB 直连、其他机型未验证。Windows 中继同理（OpenSSH 服务器 + platform-tools，`phone.sh` 在 WSL/Git Bash 跑），未实测。
-- **手机装 Tailscale 直连**：国内不成立，代理 VPN 已占唯一 VPN 槽位；不用代理 VPN 的可试，未实测。
+- **FlClash 内置 Tailscale（预览版，普通用户新选项，未实测全链）**：FlClash 0.9.6-pre.2 起换 Concord 内核，Tailscale 有单独设置页。手机不用再装官方 Tailscale App，也不用抢安卓唯一的 VPN 槽位，代理和 tailnet 在同一个 App 里跑。登录在设置页点「登录」打开链接，用自己的 Tailscale 账号批准，或填 auth-key；tailnet 开了设备审批的，还要在管理后台批准这台设备。边界先说清：Concord 的 Tailscale 是出站节点，手机能访问 tailnet 里的电脑和服务，但 tailnet 入站连接不受支持，云端 Muse 不能直接连进手机的端口。它只补通道层，执行端点和 shell 身份还要另配（比如 Termux sshd 主动连出到中继、无线调试配对拿 shell 身份），整条链我们还没实测跑通。想试的按这个顺序来：先在 FlClash 里登录，确认管理后台能看到这台手机；再配执行端点；最后让 Muse 验证能不能连上。连不上先看 FlClash 里的登录状态，别在 adb 层打转。
+- **手机装官方 Tailscale App 直连**：国内不成立，代理 VPN 已占唯一 VPN 槽位；不用代理 VPN 的可试，未实测。用 FlClash 的走上一条，不用装官方 App。
 - **Cloudflare Tunnel 出站（还没做）**：手机跑 cloudflared 出站，Muse 经 CF 访问，不占 VPN 槽位、不要 root。需三层齐：通道、执行端点（过渡 Termux sshd，产品形态内置命令桥）、无线调试配对拿 shell 身份；只转发命令口加 Access 鉴权，命名隧道要 CF 域名。
 - **自有公网服务器中继（理论可行，未实测）**：手机出站连服务器保长连接，Muse 经自定义连接器连服务器转发；不用 Tailscale、不占 VPN 槽位、不要 root，执行端靠无线调试配对。保活、重连、鉴权自己做，只转发命令口。
 - **公网 IP 直连（能通，代价在安全）**：有公网 IP 云端可直连；家宽 IP 多动态，IPv6 要两边通，命令口暴露公网必须做 token 鉴权和加密。
@@ -68,7 +69,7 @@ Muse 在云端，手机在局域网和 NAT 后面，云端够不着手机，先�
 
 - 只在小米 17 / HyperOS 4（Android 17）上实测过，其他机型和系统没验证。
 - 岛是 HyperOS 专属，其他品牌没有岛，操控部分照常能用，降级表现未验证。
-- 安装有门槛：先要一条云端到手机的通道（见「通道」一节；没 root 又没有常开电脑目前用不了），通道末端那台机器再经 USB 或无线调试连 adb；读控件树要开无障碍权限，小窗预览要悬浮窗权限（首次授权完整路径还没实测）。不一定需要 root。纯手机端自助启用没做。
+- 安装有门槛：先要一条云端到手机的通道（见「通道」一节；没 root 又没有常开电脑的，可以试 FlClash 内置 Tailscale 这条，但整条链还没实测跑通），通道末端那台机器再经 USB 或无线调试连 adb；读控件树要开无障碍权限，小窗预览要悬浮窗权限（首次授权完整路径还没实测）。不一定需要 root。纯手机端自助启用没做。
 - 配方录制只覆盖虚拟屏动作。锚点稳定化这类判断活在 Muse 一侧，按技能包完成，不用用户手动改配方。
 - App 没有行为日志，也没有「候选重复序列」自动提示。主动学配方的判断在 Muse 一侧，靠技能包，不靠 App 记录。
 
@@ -82,7 +83,7 @@ APK 直接下载：仓库 Releases 里有预编译 APK（debug 签名，和作�
 
 技能包这样给 Muse：把仓库地址发给它，让它克隆后把 `skill/tartop-phone-control/` 整个目录复制到它自己的 `~/workspace/custom-skills/tartop-phone-control/`（Muse 的自定义技能就放这个目录，放好后新会话能搜到）；或者直接把 `skill/tartop-phone-control/SKILL.md` 文件发给它，让它照着做并存成技能。两种都行，前一种更省事。
 
-剩下的让它带着你走：先配好通道（root 同款方法或常开电脑中继），再装机（APK 从 Releases 下）、开无障碍权限（小窗预览另开悬浮窗）、连 adb 拉起守护进程、跑通第一个任务，技能包里都有「带着用户启用」引导，你跟着它点就行。电脑侧入口是 `tools/phone.sh`（通用版，在通道末端能碰到手机的那台机器上跑，Windows 在 WSL/Git Bash 里跑；USB 插线自动识别或无线调试 `pair`/`connect`；`up` 开场、`tree` 读树、`shot` 瘦身截图、`down` 收尾）。要接或改挞控的 Muse 看 `docs/INTERFACE.md`（守护进程命令协议、phone.sh 接口、配方格式、岛与播报、改代码入口，含哪些接口稳定、哪些可能变）；配方格式完整版见 `docs/RECIPES.md`，示例配方在 `recipes/`。
+剩下的让它带着你走：先配好通道（root 同款方法、常开电脑中继，或 FlClash 内置 Tailscale），再装机（APK 从 Releases 下）、开无障碍权限（小窗预览另开悬浮窗）、连 adb 拉起守护进程、跑通第一个任务，技能包里都有「带着用户启用」引导，你跟着它点就行。电脑侧入口是 `tools/phone.sh`（通用版，在通道末端能碰到手机的那台机器上跑，Windows 在 WSL/Git Bash 里跑；USB 插线自动识别或无线调试 `pair`/`connect`；`up` 开场、`tree` 读树、`shot` 瘦身截图、`down` 收尾）。要接或改挞控的 Muse 看 `docs/INTERFACE.md`（守护进程命令协议、phone.sh 接口、配方格式、岛与播报、改代码入口，含哪些接口稳定、哪些可能变）；配方格式完整版见 `docs/RECIPES.md`，示例配方在 `recipes/`。
 
 ## 灵感来源
 
