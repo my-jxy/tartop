@@ -1,5 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools"><uses-permission android:name="android.permission.INTERNET" />
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools"><permission android:name="com.an.tartop.permission.CHANNEL_PAIR" android:protectionLevel="signature" />
+    <uses-permission android:name="com.an.tartop.permission.CHANNEL_PAIR" />
+    <uses-permission android:name="android.permission.INTERNET" />
     
     <uses-permission android:name="android.permission.RECEIVE_SMS" />
     <uses-permission android:name="android.permission.READ_SMS" />
@@ -129,6 +131,7 @@
         <package android:name="moe.shizuku.privileged.api" />
     </queries>
 
+    <uses-sdk tools:overrideLibrary="top.yukonga.miuix.kmp.blur" />
     <application android:name=".MikaApp" android:allowBackup="false" android:icon="@mipmap/ic_launcher" android:supportsRtl="true" android:label="@string/app_name" android:localeConfig="@xml/locales_config" android:networkSecurityConfig="@xml/network_security_config" android:theme="@android:style/Theme.Material.Light.NoActionBar"><activity android:name=".ui.MainActivity" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|uiMode|density" android:enableOnBackInvokedCallback="true" android:exported="true" android:launchMode="singleTask" android:theme="@style/Theme.Mika" android:windowSoftInputMode="adjustResize">
             
             <intent-filter>
@@ -183,4 +186,31 @@
                 <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
             </intent-filter>
         </receiver>
+        <service android:name=".channel.TsnetService" android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="tartop_tailnet_channel" />
+        </service>
+        <service android:name="com.wangzan101.mika.channel.BootstrapService" android:exported="true" android:permission="com.an.tartop.permission.CHANNEL_PAIR" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="tartop daemon bootstrap watchdog" />
+        </service>
+        <receiver android:name="com.wangzan101.mika.channel.BootReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+        <service android:name="com.wangzan101.mika.channel.ChannelRecoverJobService" android:exported="true" android:permission="android.permission.BIND_JOB_SERVICE" />
+        <receiver android:name="com.wangzan101.mika.channel.ChannelRecoverReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="com.an.tartop.channel.RECOVER" />
+            </intent-filter>
+        </receiver>
+        <receiver android:name=".channel.PairInputReceiver" android:exported="false" />
+        <activity android:name=".channel.ChannelTestActivity" android:exported="true" android:label="通道测试" />
+        <activity android:name=".channel.ShellActivity" android:exported="true" android:label="挞控" android:theme="@android:style/Theme.Material.NoActionBar" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|uiMode|density">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
         </application></manifest>

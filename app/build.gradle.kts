@@ -83,7 +83,9 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            ndk { abiFilters += "arm64-v8a" }
+            // 无电脑通道:模拟器测试用 -PemuX86 切 x86_64(Go 子进程不能走 arm 转译)
+            if (providers.gradleProperty("emuX86").isPresent) ndk { abiFilters += "x86_64" }
+            else ndk { abiFilters += "arm64-v8a" }
         }
         // 看流畅度用的包:和发布版一样不可调试(调试包不做预先编译,界面慢好几倍,手感不作数),
         // 用本机调试签名,能直接覆盖调试包、保留数据;可被性能工具采样。./gradlew :app:assemblePerf
@@ -115,6 +117,7 @@ android {
         compose = true
         aidl = true
         buildConfig = true
+        resValues = true
     }
 }
 
@@ -139,6 +142,19 @@ dependencies {
     // 微信绑定二维码只在本机编码，不调用在线图片服务。
     implementation(libs.shizuku.api)
     implementation(libs.shizuku.provider)
+    // 无电脑通道阶段 4:界面壳 Miuix 玻璃栈 + 配对二维码
+    implementation(libs.zxing.core)
+    implementation("top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-rc05")
+    implementation("top.yukonga.miuix.kmp:miuix-preference-android:0.9.5-rc05")
+    implementation("top.yukonga.miuix.kmp:miuix-icons-symbol-android:0.9.5-rc05")
+    implementation("top.yukonga.miuix.kmp:miuix-material-android:0.9.5-rc05")
+    implementation("top.yukonga.miuix.kmp:miuix-blur-android:0.9.5-rc05")
+    implementation("top.yukonga.miuix.kmp:miuix-squircle-android:0.9.5-rc05")
+    implementation("top.yukonga.miuix.kmp:miuix-glass-android:0.9.5-rc05")
+    // 无电脑通道阶段 2:无线调试自举(App 内 ADB 客户端 + Conscrypt TLS + 证书生成)
+    implementation("com.github.MuntashirAkon:libadb-android:3.1.1")
+    implementation("org.conscrypt:conscrypt-android:2.5.3")
+    implementation("com.github.MuntashirAkon:sun-security-android:1.1")
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

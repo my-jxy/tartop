@@ -43,11 +43,11 @@ public class IslandService extends Service {
     private static final String PREFS = "island_state";
     private static final String KEY_GLOW = "glow_enabled";
     private static final int NOTIF_ID = 9202;
-    // 双通知(2026-12-11 小柠檬定版,真机实证):9202=promoted 芯片通知
-    // (低重要性渠道,只承载小岛,通知页进静默区不单独展开深色卡),
-    // 9203=标准通知玻璃大卡。单通知 promoted 时大卡被系统按实况卡渲染
-    // 成深色不透明卡,删 miui.focus.* 也变不了玻璃(0.1.56 实证);
-    // 同组 summary 也会被 promoted 子卡带偏成深色,故双通知不分组。
+    // 单通知(2026-12-12 回退定版):2026-12-11 的双通知实验(9202 芯片+
+    // 9203 玻璃卡)已撤,定版就用 v0.1.55 的单通知形态。双通知
+    // 在锁屏会被 HyperOS 渲染成两张同文案卡片、芯片卡无按钮,实证
+    // 不可用(2026-12-12 锁屏截图)。9203 只保留作旧版残留清理用:
+    // 发岛与收岛时一并 cancel,保证升级后不留孤儿卡。
     private static final int NOTIF_ID_GLASS = 9203;
     private static final String CHANNEL = "island_op";
     private static final String CHANNEL_CHIP = "island_chip";
@@ -101,7 +101,17 @@ public class IslandService extends Service {
     // (只在操控手机时开):每次 SHOW 由 glow extra 显式决定,HIDE 清零
     private boolean working = false;
     private boolean islandVisible = false;
+    // 本进程是否已调过 startForeground:TOGGLE 分支在被 startForegroundService
+    // 拉起时必须先补 startForeground,否则 5 秒超时被系统杀进程(阶段四实测崩溃)
+    private boolean foreground = false;
     private boolean glowEnabled = false;
+    // 本次服务会话内光圈窗是否已被显式打开(SHOW glow=true 或通知按钮开)。
+    // 服务重启后为 false:偏好恢复不自动亮窗——光圈只在操控进行时亮
+    // (2026-12-14 真机实测:偏好 true 时服务重启没人操控也亮一圈)。
+    private boolean glowSession = false;
+
+    /** 光圈窗此刻是否应亮着:偏好开且本会话已显式打开。 */
+    private boolean glowOn() { return glowEnabled && glowSession; }
 
     private WindowManager wm;
     private GlowView glow;
@@ -111,7 +121,8 @@ public class IslandService extends Service {
 
     @Override public void onCreate() {
         super.onCreate();
-        // 光圈状态从持久化恢复(她在通知按钮上手动开/关的结果,重启服务记得住)
+        // 光圈偏好从持久化恢复(只决定语义状态);glowSession 不恢复,
+        // 服务启动不自动亮窗,须等 SHOW glow=true 或按钮显式开(见 glowSession 注释)
         glowEnabled = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_GLOW, false);
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
@@ -122,6 +133,11 @@ public class IslandService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        // FGS 纪律:本服务被 startForegroundService 拉起时 5 秒内必须
+        // startForeground,任何分支(含 HIDE)都不能跳过,否则系统抛
+        // ForegroundServiceDidNotStartInTimeException 杀进程、连带通道
+        // 子进程(2026-12-14 真机两次实测)。入口先无条件进前台。
+        ensureForeground();
         String action = intent != null ? intent.getAction() : null;
         if (ACTION_HIDE.equals(action)) {
             working = false;
@@ -130,30 +146,54 @@ public class IslandService extends Service {
             shortUntil = 0L;
             shortSince = 0L;
             glowEnabled = false;
+            glowSession = false;
+            persistGlow(); // HIDE 清窗且偏好落盘为关,下次启动恢复不会再自动亮
             hideOverlays();
             NotificationManager nmHide = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
             if (nmHide != null) nmHide.cancel(NOTIF_ID_GLASS);
             stopForeground(true);
+            foreground = false;
             islandVisible = false;
             stopSelf();
             return START_NOT_STICKY;
         }
         if (ACTION_TOGGLE_FLOAT.equals(action)) {
+            ensureForeground();
             toggleFloatWindow();
-            refreshNotificationIfVisible();
+            if (working) postIsland();
             return START_NOT_STICKY;
         }
         if (ACTION_TOGGLE_MODE.equals(action)) {
-            writeMode(MODE_REAL.equals(readMode()) ? MODE_VIRTUAL : MODE_REAL);
-            refreshNotificationIfVisible();
+            ensureForeground();
+            boolean toReal = !MODE_REAL.equals(readMode());
+            writeMode(toReal ? MODE_REAL : MODE_VIRTUAL);
+            lastStatus = toReal ? "已切真屏接管" : "已回后台模式";
+            if (working) postIsland();
             return START_NOT_STICKY;
         }
         if (ACTION_TOGGLE_GLOW.equals(action)) {
-            // 通知按钮「开/关光圈」:翻转状态 → 持久化 → 立即生效 → 刷新按钮文案
-            glowEnabled = !glowEnabled;
-            persistGlow();
-            if (glowEnabled) { showOrUpdate(lastText); } else { removeGlow(); }
-            refreshNotificationIfVisible();
+            // 通知按钮「开/关光圈」:翻转状态 → 持久化 → 立即生效 → 刷新按钮文案。
+            // 悬浮窗权限未授予时不许静默失败(2026-12-14 实测:权限被系统置 ignore 后
+            // 两按钮点了毫无反应):保持关状态、岛上明说、引导去授权页。
+            ensureForeground();
+            if (glow == null && !Settings.canDrawOverlays(this)) {
+                lastStatus = "光圈需悬浮窗权限";
+                openOverlaySettings();
+            } else if (glow != null) {
+                // 按窗的实际亮灭翻转:服务重启后偏好为开但窗没亮时,点按钮是开窗
+                glowEnabled = false;
+                glowSession = false;
+                persistGlow();
+                removeGlow();
+                lastStatus = "光圈已关";
+            } else {
+                glowEnabled = true;
+                glowSession = true;
+                persistGlow();
+                showOrUpdate(lastText);
+                lastStatus = "光圈已开";
+            }
+            if (working) postIsland();
             return START_NOT_STICKY;
         }
         // text=语义步骤(粘性:带了才换,不带保持上次);status=实时动作状态
@@ -199,12 +239,15 @@ public class IslandService extends Service {
         working = true;
         if (intent != null && intent.hasExtra("glow")) {
             glowEnabled = intent.getBooleanExtra("glow", false);
+            glowSession = glowEnabled; // 显式 glow=true 才算本会话打开光圈窗
             persistGlow();
         }
         postIsland();
         islandVisible = true;
-        // 手动岛(自动联动已按用户指示撤销):SHOW 即亮,光圈只看 glow 开关
-        if (glowEnabled) { showOrUpdate(lastText); } else { removeGlow(); }
+        // 手动岛(自动联动已按用户指示撤销):SHOW 即亮;光圈窗只在本会话
+        // 已显式打开时亮,守护进程不带 glow 的状态刷新只保持现状,不凭
+        // 恢复的偏好自动亮窗(服务重启后须等下一次显式 glow=true)。
+        if (glowOn()) { showOrUpdate(lastText); } else { removeGlow(); }
         return START_NOT_STICKY;
     }
 
@@ -325,51 +368,55 @@ public class IslandService extends Service {
     }
 
     private void toggleFloatWindow() {
-        if (FloatWindowService.Companion.isEnabledPref(this)) {
+        // 开关判定以服务实际运行态为准,不只看偏好:偏好与实际态脱节时
+        // (服务被系统杀掉而偏好仍 true)只看偏好会把「打开」误判成「关闭」,
+        // 表现为点了没反应。
+        if (FloatWindowService.Companion.getRunning()) {
             FloatWindowService.Companion.setEnabledPref(this, false);
             stopService(new Intent(this, FloatWindowService.class));
+            lastStatus = "小窗已收起";
         } else if (Settings.canDrawOverlays(this)) {
             FloatWindowService.Companion.setEnabledPref(this, true);
             try {
                 startForegroundService(new Intent(this, FloatWindowService.class));
-            } catch (Exception ignored) {}
+                lastStatus = "小窗已显示";
+            } catch (Exception e) {
+                lastStatus = "小窗启动失败";
+            }
+        } else {
+            lastStatus = "小窗需悬浮窗权限";
+            openOverlaySettings();
         }
     }
 
+    /** TOGGLE 分支入口守卫:本进程还没进前台态时先补 startForeground,
+     *  防 startForegroundService 拉起后 5 秒超时被杀。 */
+    private void ensureForeground() {
+        if (!foreground) postIsland();
+    }
 
-    /** 发双通知:标准玻璃大卡先发,promoted 芯片(前台服务通知)后发。 */
+    /** 悬浮窗权限未授予时引导去系统授权页。后台启动 Activity 在 HyperOS 上
+     *  实测被 BAL 拦下(2026-12-14),故同时弹 Toast 明说,岛文案也同步提示,
+     *  不让按钮点了像没反应。 */
+    private void openOverlaySettings() {
+        mainHandler.post(() -> android.widget.Toast.makeText(this,
+            "挞控需要悬浮窗权限,请在设置里打开", android.widget.Toast.LENGTH_LONG).show());
+        try {
+            Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                android.net.Uri.parse("package:" + getPackageName()));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception ignored) {}
+    }
+
+
+    /** 发单通知:一张 promoted 前台通知同时承载小岛芯片与大卡按钮。
+     *  顺带 cancel 旧双通知实验的 9203,升级后不留第二张卡。 */
     private void postIsland() {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        if (nm != null) nm.notify(NOTIF_ID_GLASS, buildGlassNotification(lastText));
-        startForeground(NOTIF_ID, buildChipNotification(lastText));
-    }
-
-    /** promoted 芯片通知:只承载小岛(ShortCriticalText 分时复用同旧),
-     *  低重要性渠道,通知页进静默区,不单独展开深色卡。 */
-    private Notification buildChipNotification(String text) {
-        Intent open = new Intent(this, PreviewActivity.class);
-        PendingIntent pi = PendingIntent.getActivity(this, 0, open,
-            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification.Builder b = new Notification.Builder(this, CHANNEL_CHIP)
-            .setSmallIcon(islandPic())
-            .setLargeIcon(islandPic())
-            .setContentTitle("\uD83C\uDF65 " + text)
-            .setContentText(actionLine() + " \u00B7 " + (MODE_REAL.equals(readMode()) ? "真屏接管中" : "后台模式"))
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setVisibility(Notification.VISIBILITY_PUBLIC)
-            .setContentIntent(pi);
-        if (Build.VERSION.SDK_INT >= 36) {
-            String st = smallIslandText();
-            String sct = st.length() > 10 ? st.substring(0, 10) : st;
-            b.setShortCriticalText(sct);
-            try {
-                Notification.Builder.class
-                    .getMethod("setRequestPromotedOngoing", boolean.class)
-                    .invoke(b, true);
-            } catch (Exception ignored) {}
-        }
-        return b.build();
+        if (nm != null) nm.cancel(NOTIF_ID_GLASS);
+        startForeground(NOTIF_ID, buildGlassNotification(lastText));
+        foreground = true;
     }
 
     private Notification buildGlassNotification(String text) {
@@ -389,9 +436,18 @@ public class IslandService extends Service {
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setContentIntent(pi);
 
-        // 玻璃大卡=标准通知(2026-12-11 双通知):不申请 promoted、不带
-        // ShortCriticalText、不下发 miui.focus.*,吃 HyperOS 通知页玻璃材质;
-        // 小岛芯片拆到 buildChipNotification 的 promoted 子通知上。
+        // 单通知同时带 promoted 芯片(ShortCriticalText 分时复用)与大卡
+        // 三个按钮(v0.1.55 定版形态):锁屏与通知页都只有这一张卡。
+        if (Build.VERSION.SDK_INT >= 36) {
+            String st = smallIslandText();
+            String sct = st.length() > 10 ? st.substring(0, 10) : st;
+            b.setShortCriticalText(sct);
+            try {
+                Notification.Builder.class
+                    .getMethod("setRequestPromotedOngoing", boolean.class)
+                    .invoke(b, true);
+            } catch (Exception ignored) {}
+        }
         // Island action buttons: toggle the floating preview window and the
         // virtual/real screen mode; both intents come back to this service.
         boolean floatOn = FloatWindowService.Companion.isEnabledPref(this);
@@ -414,13 +470,20 @@ public class IslandService extends Service {
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         b.addAction(new Notification.Action.Builder(
             Icon.createWithResource(this, R.drawable.ic_island),
-            glowEnabled ? "关光圈" : "开光圈", glowPi).build());
+            glowOn() ? "关光圈" : "开光圈", glowPi).build());
         return b.build();
     }
 
     @Override public void onDestroy() {
         mainHandler.removeCallbacks(shortRevert);
         hideOverlays();
+        // 服务被 stopservice/系统回收时也要摘干净两张卡,不留孤儿通知
+        // (2026-12-12 残留事故:stopservice 绕过 ACTION_HIDE 的 cancel)。
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm != null) {
+            nm.cancel(NOTIF_ID_GLASS);
+            nm.cancel(NOTIF_ID);
+        }
         super.onDestroy();
     }
 }

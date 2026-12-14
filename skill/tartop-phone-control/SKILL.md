@@ -126,12 +126,29 @@ Muse 一步步带着走：**先检测状态，再分步引导，每步用人话�
      接近（常开电脑 + tailnet 转发）。用户手机有 root 的，
      也可以照作者同款方法：TailMate（KernelSU 模块）进
      tailnet + VD-dropbear 开 SSH，只限 root 用户。
-   - **手机装 Tailscale 直连：对国内用户不成立，不要引导。**
+   - **FlClash 内置 Tailscale（预览版，普通用户新选项，未实测
+     全链）。** FlClash 0.9.6-pre.2 起换 Concord 内核，
+     Tailscale 有单独设置页，手机不用装官方 Tailscale App，
+     也不抢安卓唯一的 VPN 槽位，代理和 tailnet 在同一个
+     App 里跑。引导顺序：让用户在 FlClash 的 Tailscale
+     设置页点「登录」打开链接，用自己的 Tailscale 账号
+     批准（或填 auth-key；tailnet 开了设备审批的还要在
+     管理后台批准这台设备），登录后回读确认管理后台能
+     看到这台手机、设置页状态不是「需要登录」。边界要
+     跟用户说清：Concord 的 Tailscale 是出站节点，手机
+     能访问 tailnet 里的电脑和服务，但 tailnet 入站连接
+     不受支持，云端 Muse 不能直接连进手机的端口。它只
+     补通道层，执行端点（过渡形态 Termux sshd 主动连出
+     到中继）和 shell 身份（无线调试配对）还要另配，
+     整条链没实测跑通之前不要向用户承诺能用。连不上先
+     查 FlClash 登录状态，不要在 adb 层打转。
+   - **手机装官方 Tailscale App 直连：对国内用户不成立，不要引导。**
      安卓 VPN 槽位只有一个，国内用户用 Muse 本来就要开代理
-     VPN，槽位已被占，手机 Tailscale App 进不来。本机那套
-     TailMate+dropbear 是 root 模块，只限 root 用户照同款方法用。
-     只有不用代理 VPN 的用户才谈得上这条，且无线调试端口
-     每次开关都变、adbd 是否在 VPN 接口监听未实测。
+     VPN，槽位已被占，手机 Tailscale App 进不来。用
+     FlClash 的走上一条。本机那套 TailMate+dropbear 是
+     root 模块，只限 root 用户照同款方法用。只有不用
+     代理 VPN 的用户才谈得上官方 App 这条，且无线调试
+     端口每次开关都变、adbd 是否在 VPN 接口监听未实测。
    - **Cloudflare Tunnel 出站（还没做）。**
      手机侧跑 cloudflared 主动连 CF 边缘，Muse VM 经 CF
      访问，不占 VPN 槽位、不要 root，出站跟随手机现有网络

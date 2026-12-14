@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -22,11 +23,13 @@ import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.wangzan101.mika.R
 import org.json.JSONObject
 import java.io.File
 import kotlin.math.abs
@@ -85,11 +88,16 @@ class FloatWindowService : Service() {
     private lateinit var wm: WindowManager
     private lateinit var params: WindowManager.LayoutParams
     private lateinit var root: FrameLayout
+    private lateinit var card: FrameLayout
+    private lateinit var handleBar: TextView
     private lateinit var imageView: ImageView
     private lateinit var placeholderView: TextView
     private lateinit var topBar: LinearLayout
     private lateinit var resizeHandle: TextView
     private lateinit var tabLabel: TextView
+    private lateinit var tabIcon: ImageView
+    private var controlsShown = false
+    private val hideControlsRunnable = Runnable { setControlsShown(false) }
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var mode = Mode.NORMAL
@@ -213,39 +221,71 @@ class FloatWindowService : Service() {
     private fun windowBackground(radiusDp: Float): GradientDrawable = GradientDrawable().apply {
         setColor(0xF2141418.toInt())
         cornerRadius = dp(radiusDp.toInt()).toFloat()
-        setStroke(dp(1), 0x66FFFFFF)
+        setStroke(dp(1), 0x33FFFFFF)
+    }
+
+    private fun styleCard(radiusDp: Int) {
+        card.background = windowBackground(radiusDp.toFloat())
+        card.clipToOutline = true
+        card.outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, dp(radiusDp).toFloat())
+            }
+        }
+        card.elevation = dp(16).toFloat()
+    }
+
+    private fun setControlsShown(show: Boolean) {
+        controlsShown = show
+        mainHandler.removeCallbacks(hideControlsRunnable)
+        val target = if (show && mode == Mode.NORMAL) 1f else 0f
+        topBar.animate().alpha(target).setDuration(160).start()
+        if (::handleBar.isInitialized) handleBar.animate().alpha(if (show) 0f else 1f).setDuration(160).start()
+        resizeHandle.animate().alpha(target).setDuration(160).start()
+        topBar.isClickable = show
+        resizeHandle.isClickable = show
+        if (show) mainHandler.postDelayed(hideControlsRunnable, 2600)
     }
 
     private fun buildWindow() {
         root = FrameLayout(this).apply {
-            background = windowBackground(12f)
-            clipToOutline = true
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            clipChildren = false
+            clipToPadding = false
         }
+        card = FrameLayout(this)
+        styleCard(24)
+        root.addView(card, FrameLayout.LayoutParams(-1, -1))
         imageView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             visibility = View.GONE
         }
-        root.addView(imageView, FrameLayout.LayoutParams(-1, -1))
+        card.addView(imageView, FrameLayout.LayoutParams(-1, -1))
         placeholderView = TextView(this).apply {
             text = "虚拟屏未开启"
             setTextColor(Color.LTGRAY)
             textSize = 14f
             gravity = Gravity.CENTER
         }
-        root.addView(placeholderView, FrameLayout.LayoutParams(-1, -1))
+        card.addView(placeholderView, FrameLayout.LayoutParams(-1, -1))
 
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            setBackgroundColor(0x59000000)
-            setPadding(dp(6), dp(2), dp(6), dp(2))
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(22).toFloat()
+                setColor(0xE62B2B30.toInt())
+            }
+            elevation = dp(8).toFloat()
+            alpha = 0f
         }
         val btnFull = TextView(this).apply {
-            text = "⛶"
+            text = "▣"
             setTextColor(Color.WHITE)
             textSize = 16f
             gravity = Gravity.CENTER
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setPadding(dp(10), dp(5), dp(10), dp(5))
             setOnClickListener { toggleFullscreen() }
         }
         val btnClose = TextView(this).apply {
@@ -253,7 +293,7 @@ class FloatWindowService : Service() {
             setTextColor(Color.WHITE)
             textSize = 16f
             gravity = Gravity.CENTER
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setPadding(dp(10), dp(5), dp(10), dp(5))
             setOnClickListener {
                 setEnabledPref(this@FloatWindowService, false)
                 stopSelf()
@@ -261,17 +301,30 @@ class FloatWindowService : Service() {
         }
         topBar.addView(btnFull)
         topBar.addView(btnClose)
-        root.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+        card.addView(topBar, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(10) })
+
+        handleBar = TextView(this).apply {
+            text = "•••"
+            setTextColor(0xE6FFFFFF.toInt())
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setShadowLayer(dp(3).toFloat(), 0f, dp(1).toFloat(), 0x99000000.toInt())
+            setOnClickListener { setControlsShown(true) }
+        }
+        card.addView(handleBar, FrameLayout.LayoutParams(dp(52), dp(24), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+            topMargin = dp(2)
+        })
 
         resizeHandle = TextView(this).apply {
             text = "⤢"
             setTextColor(0xCCFFFFFF.toInt())
             textSize = 15f
             gravity = Gravity.CENTER
-            setBackgroundColor(0x40000000)
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0x66000000) }
             setPadding(dp(8), dp(4), dp(8), dp(4))
+            alpha = 0f
         }
-        root.addView(resizeHandle, FrameLayout.LayoutParams(dp(44), dp(36), Gravity.BOTTOM or Gravity.END))
+        card.addView(resizeHandle, FrameLayout.LayoutParams(dp(44), dp(36), Gravity.BOTTOM or Gravity.END))
 
         tabLabel = TextView(this).apply {
             text = "屏"
@@ -280,14 +333,27 @@ class FloatWindowService : Service() {
             gravity = Gravity.CENTER
             visibility = View.GONE
         }
-        root.addView(tabLabel, FrameLayout.LayoutParams(-1, -1))
+        card.addView(tabLabel, FrameLayout.LayoutParams(-1, -1))
+        tabIcon = ImageView(this).apply {
+            setImageResource(R.drawable.island_avatar)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setOval(0, 0, view.width, view.height)
+                }
+            }
+        }
+        card.addView(tabIcon, FrameLayout.LayoutParams(dp(54), dp(54), Gravity.CENTER))
 
         val startW = (screenW * 0.45f).toInt().coerceAtLeast(dp(160))
         val startH = (startW * 1.6f).toInt().coerceAtMost((screenH * 0.62f).toInt())
         params = WindowManager.LayoutParams(
             startW, startH,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -312,6 +378,8 @@ class FloatWindowService : Service() {
         imageView.setOnTouchListener(bodyTouch)
         placeholderView.setOnTouchListener(bodyTouch)
         tabLabel.setOnTouchListener(bodyTouch)
+        tabIcon.setOnTouchListener(bodyTouch)
+        card.setOnTouchListener(bodyTouch)
         // 右下角缩放手柄
         resizeHandle.setOnTouchListener { _, ev ->
             if (mode != Mode.NORMAL) return@setOnTouchListener false
@@ -342,14 +410,18 @@ class FloatWindowService : Service() {
     private var resizeStartX = 0f; private var resizeStartY = 0f
     private var collapsedStartY = 0; private var collapsedStartRawY = 0f
     private var collapsedMoved = false
+    private var dragMoved = false
 
     private fun dragTouch(ev: MotionEvent, allowSnap: Boolean): Boolean {
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 dragStartX = params.x; dragStartY = params.y
                 dragStartRawX = ev.rawX; dragStartRawY = ev.rawY
+                dragMoved = false
+                setControlsShown(true)
             }
             MotionEvent.ACTION_MOVE -> {
+                if (abs(ev.rawX - dragStartRawX) > dp(6) || abs(ev.rawY - dragStartRawY) > dp(6)) dragMoved = true
                 params.x = (dragStartX + (ev.rawX - dragStartRawX).toInt())
                     .coerceIn(-params.width / 3, screenW - params.width * 2 / 3)
                 params.y = (dragStartY + (ev.rawY - dragStartRawY).toInt())
@@ -358,6 +430,7 @@ class FloatWindowService : Service() {
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (allowSnap) maybeCollapse()
+                if (mode == Mode.NORMAL) setControlsShown(true)
             }
         }
         return true
@@ -375,18 +448,23 @@ class FloatWindowService : Service() {
 
     private fun collapse(to: Mode) {
         savedGeom = intArrayOf(params.x, params.y, params.width, params.height)
-        val tabW = dp(30); val tabH = dp(110)
+        // 系统小窗式贴边:胶囊本体 56×56dp,中心压在屏幕边缘,只露半截与半个图标。
+        // root 四周有 14dp 透明阴影边距,故窗口 84×84dp,横向再外移 42dp。
+        val tabW = dp(84); val tabH = dp(84)
         params.width = tabW
         params.height = tabH
         params.y = params.y.coerceIn(0, (screenH - tabH).coerceAtLeast(0))
-        params.x = if (to == Mode.COLLAPSED_LEFT) -tabW / 2 else screenW - tabW / 2
+        params.x = if (to == Mode.COLLAPSED_LEFT) -dp(42) else screenW - dp(42)
         mode = to
         imageView.visibility = View.GONE
         placeholderView.visibility = View.GONE
         topBar.visibility = View.GONE
         resizeHandle.visibility = View.GONE
-        tabLabel.visibility = View.VISIBLE
-        root.background = windowBackground(8f)
+        tabLabel.visibility = View.GONE
+        tabIcon.visibility = View.VISIBLE
+        handleBar.visibility = View.GONE
+        setControlsShown(false)
+        styleCard(28)
         runCatching { wm.updateViewLayout(root, params) }
     }
 
@@ -397,9 +475,12 @@ class FloatWindowService : Service() {
         params.x = if (mode == Mode.COLLAPSED_LEFT) dp(8) else (screenW - params.width - dp(8)).coerceAtLeast(0)
         mode = Mode.NORMAL
         tabLabel.visibility = View.GONE
+        tabIcon.visibility = View.GONE
+        handleBar.visibility = View.VISIBLE
         topBar.visibility = View.VISIBLE
         resizeHandle.visibility = View.VISIBLE
-        root.background = windowBackground(12f)
+        styleCard(24)
+        setControlsShown(true)
         runCatching { wm.updateViewLayout(root, params) }
     }
 
@@ -430,14 +511,19 @@ class FloatWindowService : Service() {
             params.x = g[0]; params.y = g[1]; params.width = g[2]; params.height = g[3]
             mode = Mode.NORMAL
             resizeHandle.visibility = View.VISIBLE
-            root.background = windowBackground(12f)
+            handleBar.visibility = View.VISIBLE
+            root.setPadding(dp(14), dp(14), dp(14), dp(14))
+            styleCard(24)
         } else if (mode == Mode.NORMAL) {
             savedGeom = intArrayOf(params.x, params.y, params.width, params.height)
             params.x = 0; params.y = 0; params.width = screenW; params.height = screenH
             mode = Mode.FULLSCREEN
             resizeHandle.visibility = View.GONE
-            root.background = null
-            root.setBackgroundColor(Color.BLACK)
+            handleBar.visibility = View.GONE
+            setControlsShown(false)
+            root.setPadding(0, 0, 0, 0)
+            styleCard(0)
+            card.setBackgroundColor(Color.BLACK)
         } else {
             return
         }

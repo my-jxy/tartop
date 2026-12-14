@@ -30,3 +30,9 @@ docs/design/prototypes/readme-draft/*.svg
 docs/design/prototypes/readme-draft/preview.html
 docs/design/prototypes/readme-draft/takes/
 docs/design/prototypes/readme-draft/hero/real/
+
+# 无电脑通道:Go 子进程产物与运行状态不进仓库(构建法见 channel-tsnet/README.md)
+app/src/main/jniLibs/*/libtartop_tsnet.so
+channel-tsnet/*.so
+channel-tsnet/tsnet-state/
+*.bak*

@@ -118,7 +118,8 @@ object MikaCtl {
         val app = resolveApp()
         appPackage = app?.first
         service = ShellService(allowedUid = app?.second ?: Process.myUid())
-        log("daemon started pid=${Process.myPid()} uid=$uid")
+        daemonApkMtime = apkMtime()
+        log("daemon started pid=${Process.myPid()} uid=$uid apk_mtime=$daemonApkMtime")
         writeStatus()
         // 岛自动上:守护进程在,岛就在(不带 glow extra → 不开光圈;
         // 光圈由 phone.sh up 经 island step ... glow on 显式开)
@@ -149,28 +150,100 @@ object MikaCtl {
         return null
     }
 
+    // 通道自恢复看门狗（2026-12-14 锁屏测试轮实测补）：覆盖安装后 App 进程被杀，
+    // MY_PACKAGE_REPLACED 接收器在 HyperOS 上拉不起前台服务（FGS 后台启动限制），
+    // 通道静默中断到手动打开 App。守护进程是 shell 身份、不随装包被杀，
+    // 桥活动（BootstrapService 每 20 秒 ping + 通道命令）静默超过阈值且通道
+    // 启用标志为 1 时，由守护进程以 shell 身份 am start-foreground-service 拉回
+    // 两服务。用户主动关通道时 App 写标志 0 并发 watchdog-off，不会误拉。
+    @Volatile private var lastBridgeActivityMs = 0L
+    @Volatile private var watchdogArmed = true
+    @Volatile private var lastWatchdogTryMs = 0L
+
+    // 守护进程启动时加载的 APK 修改时间（自升级判据）：必须启动时定格，
+    // 实时读文件会在装包后立刻变成新包时间，旧代码进程冒充新代码。
+    @Volatile private var daemonApkMtime = 0L
+
+    private fun apkMtime(): Long {
+        if (daemonApkMtime > 0) return daemonApkMtime
+        val pkg = appPackage ?: return 0L
+        return runCatching {
+            val pm = ShellContext.create().packageManager
+            val info = pm.getApplicationInfo(pkg, 0)
+            File(info.sourceDir).lastModified()
+        }.getOrDefault(0L)
+    }
+
+    private fun channelEnabledFlag(): Boolean {
+        val bd = bridgeDir() ?: return false
+        return runCatching {
+            File(bd, "channel-enabled.txt").readText().trim() == "1"
+        }.getOrDefault(false)
+    }
+
+    private fun watchdogTick() {
+        if (!watchdogArmed) return
+        val last = lastBridgeActivityMs
+        if (last <= 0L) return
+        val now = System.currentTimeMillis()
+        if (now - last < 150_000L) return
+        if (now - lastWatchdogTryMs < 120_000L) return
+        if (!channelEnabledFlag()) return
+        lastWatchdogTryMs = now
+        val pkg = appPackage ?: return
+        log("watchdog: bridge silent ${now - last}ms, resurrecting channel services")
+        // shell 直接 start-foreground-service 被拒（服务未导出/有权限门，
+        // 2026-12-14 模拟器隔离实测 Permission Denial）：改发显式广播到
+        // App 的 ChannelRecoverReceiver，由 App 身份拉服务。
+        runCatching {
+            val p = ProcessBuilder(
+                "am", "broadcast",
+                "-a", "com.an.tartop.channel.RECOVER",
+                "-n", "$pkg/com.wangzan101.mika.channel.ChannelRecoverReceiver",
+                "-f", "0x01000000", // FLAG_INCLUDE_STOPPED_PACKAGES：进程被冻结/停止态也能送达
+            ).redirectErrorStream(true).start()
+            p.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)
+            log("watchdog: am broadcast RECOVER exit=${p.exitValue()}")
+        }.onFailure { log("watchdog: am broadcast failed: ${it.message}") }
+    }
+
     private fun pollLoop() {
         while (true) {
             try {
-                val reqs = REQ_DIR.listFiles { f -> f.name.startsWith("req-") && f.name.endsWith(".txt") }
-                    ?.sortedBy { it.name }.orEmpty()
-                for (req in reqs) {
-                    val id = req.name.removePrefix("req-").removeSuffix(".txt")
-                    val line = runCatching { req.readText().trim() }.getOrNull().orEmpty()
-                    req.delete()
-                    if (line.isEmpty()) continue
-                    val resp = try {
-                        execute(line)
-                    } catch (t: Throwable) {
-                        Log.e(TAG, "command failed: $line", t)
-                        errorJson(t.javaClass.simpleName + ": " + (t.message ?: ""))
-                    }
-                    writeResp(id, resp)
-                }
+                pollReqDir(REQ_DIR)
+                // 无电脑通道桥：App 进程被 SELinux 挡在 /data/local/tmp 外，
+                // 通道子进程把命令写进 App 专属外部目录的 mikaop-bridge/req，
+                // 守护进程同轮询执行；resp 回写主目录（App 能读、SELinux 只挡写）。
+                bridgeDir()?.let { bd -> pollReqDir(File(bd, "req"), isBridge = true) }
+                watchdogTick()
             } catch (t: Throwable) {
                 Log.e(TAG, "poll failed", t)
             }
             Thread.sleep(POLL_MS)
+        }
+    }
+
+    private fun bridgeDir(): File? {
+        val pkg = appPackage ?: return null
+        return File("/sdcard/Android/data/$pkg/files/mikaop-bridge")
+    }
+
+    private fun pollReqDir(reqDir: File, isBridge: Boolean = false) {
+        val reqs = reqDir.listFiles { f -> f.name.startsWith("req-") && f.name.endsWith(".txt") }
+            ?.sortedBy { it.name }.orEmpty()
+        for (req in reqs) {
+            val id = req.name.removePrefix("req-").removeSuffix(".txt")
+            val line = runCatching { req.readText().trim() }.getOrNull().orEmpty()
+            req.delete()
+            if (line.isEmpty()) continue
+            if (isBridge) lastBridgeActivityMs = System.currentTimeMillis()
+            val resp = try {
+                execute(line, id)
+            } catch (t: Throwable) {
+                Log.e(TAG, "command failed: $line", t)
+                errorJson(t.javaClass.simpleName + ": " + (t.message ?: ""))
+            }
+            writeResp(id, resp)
         }
     }
 
@@ -489,7 +562,7 @@ object MikaCtl {
     }
 
     /**
-     * 小岛短标顶替脉冲(2026-12-10 用户定版「动作顶替语义」分时复用):
+     * 小岛短标顶替脉冲(2026-12-10 定版「动作顶替语义」分时复用):
      * 动作开始发一次(final=false,岛侧点亮短标、执行期靠 30 秒安全窗常驻),
      * 动作结束再发一次(final=true,岛侧自此进入约 2.5 秒安静期后切回语义,
      * 且短标总可见时长不短于约 1.2 秒——时长参数集中在 IslandService 的
@@ -751,7 +824,8 @@ object MikaCtl {
     private fun errorJson(msg: String): String =
         JSONObject().put("ok", false).put("error", msg).toString()
 
-    private fun execute(line: String): String {
+    private fun execute(line: String, requestId: String = ""): String {
+        val channel = requestId.startsWith("http-")
         var tokens = line.split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (tokens.isEmpty()) return errorJson("empty command")
         // --step <base64>:任意命令可顺带语义步骤;先摘出来设定岛标题(粘性),
@@ -768,6 +842,14 @@ object MikaCtl {
             if (tokens.isEmpty()) return okJson("step" to islandStepSent)
         }
         val cmd = tokens[0]
+        // 通道敏感自查（TOCTOU 第二道闸）：Go 侧执行前检查与真正注入之间有竞态，
+        // 守护进程对通道请求在注入前再查一次前台包名；清单由 Go 侧写 sensitive-guard.txt。
+        if (channel) {
+            sensitiveGuardHit(cmd, tokens)?.let { pkg ->
+                log("sensitive guard blocked $cmd on $pkg")
+                return errorJson("sensitive_app: $pkg")
+            }
+        }
         // 录制:tap 的目标文字要在点之前取(点完界面就变了)。shortLabelWithTarget
         // 刚为短标算过同一份、树缓存还新鲜,这里再取命中缓存,零额外等待。
         val recTapTarget = if (recording && cmd == "tap") {
@@ -799,7 +881,23 @@ object MikaCtl {
             "waitfor" -> waitFor(tokens)
             "record" -> recordCommand(tokens)
             "recipe" -> recipeCommand(tokens)
-            "ping" -> okJson("pid" to Process.myPid(), "displays" to JSONArray(displays.keys.toList()))
+            "ping" -> okJson(
+                "pid" to Process.myPid(),
+                "displays" to JSONArray(displays.keys.toList()),
+                // 守护进程自升级判据：报自己加载的 APK 修改时间，App 更新后
+                // BootstrapService 发现不一致就重启守护进程换新代码（看门狗等）。
+                "apk_mtime" to apkMtime(),
+            )
+            "watchdog-off" -> {
+                watchdogArmed = false
+                log("watchdog disarmed by app")
+                okJson("watchdog" to false)
+            }
+            "watchdog-on" -> {
+                watchdogArmed = true
+                lastBridgeActivityMs = System.currentTimeMillis()
+                okJson("watchdog" to true)
+            }
             "open" -> {
                 val (w, h, dpi) = defaultSize()
                 val width = tokens.getOrNull(1)?.toIntOrNull() ?: w
@@ -852,7 +950,7 @@ object MikaCtl {
                 val done = service.injectStroke(id, xs, ys, ts)
                 okJson("displayId" to id, "injected" to done)
             }
-            "type" -> typeText(arg(1).toInt(), arg(2))
+            "type" -> typeText(arg(1).toInt(), typeArgB64(tokens))
             "key" -> {
                 val id = arg(1).toInt(); display(id)
                 val code = keyCodeOf(arg(2)) ?: throw IllegalArgumentException("unknown key: ${arg(2)}")
@@ -1092,12 +1190,101 @@ object MikaCtl {
         if (txt != null) writeTextAtomic(txtOut, txt, "tree") else txtOut.writeText(renderTree(json))
         txtOut.setReadable(true, false)
         val winCount = json.optJSONArray("windows")?.length() ?: 0
+        // 响应带真实包名数据（S1）：packages 为树内全部节点包名，foregroundPackage
+        // 为活动/焦点窗口根包名，供通道侧做敏感复核，不再只有文件路径。
+        val pkgs = treePackages(json)
+        val fg = treeForegroundPackage(json)
+            ?: runCatching { service.packageOfTask(service.topTaskId(displayId)) }.getOrNull()
         return okJson(
             "displayId" to displayId,
             "jsonPath" to jsonOut.absolutePath,
             "txtPath" to txtOut.absolutePath,
             "windows" to winCount,
+            "packages" to JSONArray(pkgs),
+            "foregroundPackage" to (fg ?: ""),
         )
+    }
+
+    /** 树 JSON 内全部节点包名（去重保序）。 */
+    private fun treePackages(root: JSONObject): List<String> {
+        val seen = LinkedHashSet<String>()
+        fun walk(n: JSONObject) {
+            nodeStr(n, "package").takeIf { it.isNotEmpty() }?.let { seen.add(it) }
+            val kids = n.optJSONArray("children") ?: return
+            for (i in 0 until kids.length()) kids.optJSONObject(i)?.let { walk(it) }
+        }
+        val wins = root.optJSONArray("windows") ?: return emptyList()
+        for (i in 0 until wins.length()) {
+            wins.optJSONObject(i)?.optJSONObject("root")?.let { walk(it) }
+        }
+        return seen.toList()
+    }
+
+    /** 活动/焦点窗口的根包名（窗口序已按焦点优先排，取第一个有根包名的活动窗口）。 */
+    private fun treeForegroundPackage(root: JSONObject): String? {
+        val wins = root.optJSONArray("windows") ?: return null
+        var fallback: String? = null
+        for (i in 0 until wins.length()) {
+            val w = wins.optJSONObject(i) ?: continue
+            val pkg = w.optJSONObject("root")?.let { nodeStr(it, "package") }?.takeIf { it.isNotEmpty() }
+                ?: continue
+            if (fallback == null) fallback = pkg
+            if (w.optBoolean("active") || w.optBoolean("focused")) return pkg
+        }
+        return fallback
+    }
+
+    // ---------- 通道敏感自查（Go 侧清单 sensitive-guard.txt） ----------
+
+    private val GUARDED_CMDS = setOf(
+        "tree", "shot", "shotjpg", "shotfull", "tap", "swipe", "type", "key", "waitfor", "launch",
+    )
+
+    private fun sensitiveGuardList(): Set<String> {
+        // Go 侧写桥目录（App 专属外部目录的 mikaop-bridge）；BASE 作兜底
+        val candidates = listOfNotNull(
+            appPackage?.let { File("/sdcard/Android/data/$it/files/mikaop-bridge/sensitive-guard.txt") },
+            File(BASE, "sensitive-guard.txt"),
+        )
+        for (f in candidates) {
+            val list = runCatching {
+                f.readLines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+            }.getOrNull()
+            if (!list.isNullOrEmpty()) return list
+        }
+        return emptySet()
+    }
+
+    /**
+     * 通道请求注入前自查：前台包名命中清单返回该包名（调用方拒绝执行）。
+     * launch 查目标包；其余查该屏前台（topTaskId→packageOfTask）。
+     * 查不到前台时返回哨兵 "<unknown>" 同样拒绝（与 Go 侧同口径）。
+     */
+    private fun sensitiveGuardHit(cmd: String, tokens: List<String>): String? {
+        if (cmd !in GUARDED_CMDS) return null
+        val list = sensitiveGuardList()
+        if (list.isEmpty()) return null
+        if (cmd == "launch") {
+            val target = tokens.getOrNull(2) ?: return null
+            return if (target in list) target else null
+        }
+        val disp = tokens.getOrNull(1)?.toIntOrNull() ?: return "<unknown>"
+        if (disp == 0) return "<unknown>" // 通道不操作主屏（Go 侧亦拒）
+        val pkg = runCatching { service.packageOfTask(service.topTaskId(disp)) }.getOrNull()
+        if (pkg.isNullOrEmpty()) return "<unknown>"
+        return if (pkg in list) pkg else null
+    }
+
+    /** type 参数归一：已是合法 base64 的单 token 原样传；多 token 拼回原文再编码。 */
+    private fun typeArgB64(tokens: List<String>): String {
+        val rest = tokens.drop(2)
+        if (rest.size == 1) {
+            val ok = runCatching {
+                Base64.decode(rest[0], Base64.DEFAULT); true
+            }.getOrDefault(false)
+            if (ok) return rest[0]
+        }
+        return Base64.encodeToString(rest.joinToString(" ").toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
     }
 
     /**
@@ -1669,10 +1856,12 @@ object MikaCtl {
     private fun findAnchor(root: JSONObject, anchor: String): Triple<Int, Int, String>? {
         var bestScore: Triple<Int, Int, Int>? = null
         var best: Triple<Int, Int, String>? = null
-        fun walk(node: JSONObject, depth: Int) {
+        fun walk(node: JSONObject, depth: Int, ancestorClickable: Boolean) {
+            val clickableHere = ancestorClickable || node.optBoolean("clickable")
             for (key in listOf("text", "description")) {
                 val cand = nodeStr(node, key)
-                if (cand.isNotEmpty() && (anchor == cand || cand.contains(anchor))) {
+                // 审计小注 10：子串命中只认自身/祖先 clickable 的节点，防正文误点；精确命中不受限
+                if (cand.isNotEmpty() && (anchor == cand || (clickableHere && cand.contains(anchor)))) {
                     val b = node.optJSONArray("bounds")
                     if (b != null && b.length() == 4 && b.optInt(2) > b.optInt(0) && b.optInt(3) > b.optInt(1)) {
                         val area = (b.optInt(2) - b.optInt(0)) * (b.optInt(3) - b.optInt(1))
@@ -1691,12 +1880,12 @@ object MikaCtl {
             }
             val kids = node.optJSONArray("children") ?: return
             for (i in 0 until kids.length()) {
-                kids.optJSONObject(i)?.let { walk(it, depth + 1) }
+                kids.optJSONObject(i)?.let { walk(it, depth + 1, clickableHere) }
             }
         }
         val wins = root.optJSONArray("windows") ?: return null
         for (i in 0 until wins.length()) {
-            wins.optJSONObject(i)?.optJSONObject("root")?.let { walk(it, 0) }
+            wins.optJSONObject(i)?.optJSONObject("root")?.let { walk(it, 0, false) }
         }
         return best
     }
