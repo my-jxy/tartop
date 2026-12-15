@@ -223,6 +223,16 @@ object TreeBridge {
         return first
     }
 
+    /** 节点真实文本：空 EditText 的无障碍 text 会回 hint 文本（plain
+     *  EditText+hint 实测：空密码框回 hint「password」长度 8），直接
+     *  当框内文本会把基线抓错、setText 拼接还会把 hint 写进框里。
+     *  isShowingHintText 为真时真实文本为空串。 */
+    private fun effectiveText(node: android.view.accessibility.AccessibilityNodeInfo?): String? {
+        if (node == null) return null
+        if (node.isShowingHintText) return ""
+        return node.text?.toString() ?: ""
+    }
+
     private fun handleInputAction(
         svc: ScreenAccessibility,
         displayId: Int,
@@ -249,7 +259,7 @@ object TreeBridge {
             return inputResult(
                 displayId, requestId, action,
                 ok = after != null, code = if (after != null) "ok" else "focus_failed",
-                textAfter = after?.text?.toString(), isPassword = after?.isPassword ?: false,
+                textAfter = effectiveText(after), isPassword = after?.isPassword ?: false,
                 bounds = listOf(rect.left, rect.top, rect.right, rect.bottom),
             )
         }
@@ -279,7 +289,7 @@ object TreeBridge {
                     Log.i(TAG, "input action skipped: action=$action code=password_skip_settext")
                     return inputResult(displayId, requestId, action, ok = false, code = "password_skip_settext", textAfter = null, isPassword = true)
                 }
-                val current = node.text?.toString() ?: ""
+                val current = effectiveText(node) ?: ""
                 val selStart = node.textSelectionStart
                 val selEnd = node.textSelectionEnd
                 // replace=true:整段替换(ASCII 直输丢字后框里是残字,追加会叠错)
@@ -305,7 +315,11 @@ object TreeBridge {
         // 对未聚焦可编辑节点设文本时焦点节点仍为空,回退读可编辑节点
         Thread.sleep(120)
         val after = findFocusedInput(svc, displayId) ?: findEditable(svc, displayId)
-        val textAfter = after?.text?.toString()
+        // 空输入框真实文本为空（节点 text 为 null 或回 hint 文本，
+        // 见 effectiveText）：节点在场即长度 0，不能报 null 让守护
+        // 进程误判「密码框长度读不到」（模拟器 Wi-Fi 密码框实测：
+        // 空框 focusedText 回 textAfterLen=null）。
+        val textAfter = effectiveText(after)
         Log.i(TAG, "input action done: action=$action ok=$ok textAfterLen=${textAfter?.length}")
         return inputResult(displayId, requestId, action, ok = ok, code = if (ok) "ok" else "perform_failed", textAfter = textAfter, isPassword = isPassword)
     }
@@ -350,16 +364,28 @@ object TreeBridge {
             ),
         )
 
-    /** 结果必须落地:哪怕内容是 error,也绝不让守护进程干等到超时才知道。 */
+    /**
+     * 桥文件权限:属主+组读写、清 other 位(0660 等价)。
+     * 不能用属主独占(0600):桥两端是不同身份——守护进程以 shell 身份写
+     * 请求、App 身份读;App 写结果、shell 读。FUSE 层 shell 写的文件属主
+     * 不是 App,0600 会让 App 读请求直接 EACCES(模拟器实测,桥全断)。
+     * 组位是 FUSE 存储组(ext_data_rw),桥两端都在此组下访问;第三方
+     * App 被分区存储的目录隔离挡在桥目录外,够不到文件本身。
+     */
+    private fun restrictToOwner(f: File) {
+        // Os.chmod 精确设 0660;File.setReadable 的 ownerOnly 语义给不出组位。
+        runCatching { android.system.Os.chmod(f.absolutePath, 0b110110000) }
+    }
+
+    /** 结果必须落地:哪怕内容是 error,也绝不让守护进程干等到超时才知道。
+     *  结果含 text_after 落地证据与界面文本,写入即桥权限(0660,清
+     *  other 位),不再全局放宽靠守护进程事后擦除(擦除保留作纵深)。 */
     private fun writeResult(dir: File, displayId: Int, result: JsonObject) {
         runCatching {
             val jsonFile = File(dir, "tree-$displayId.json")
             val txtFile = File(dir, "tree-$displayId.txt")
-            writeTextAtomic(jsonFile, prettyJson.encodeToString(JsonObject.serializer(), result))
-            writeTextAtomic(txtFile, renderTree(result))
-            // 守护进程以 shell 身份读 App 外部目录,放宽读权限兜底(与预览镜像同理)
-            jsonFile.setReadable(true, false)
-            txtFile.setReadable(true, false)
+            writeTextAtomicRestricted(jsonFile, prettyJson.encodeToString(JsonObject.serializer(), result))
+            writeTextAtomicRestricted(txtFile, renderTree(result))
             Log.i(TAG, "result written: json=" + jsonFile.absolutePath + " bytes=" + jsonFile.length())
         }.onFailure { Log.e(TAG, "write tree result failed", it) }
     }
@@ -388,6 +414,16 @@ object TreeBridge {
         val tmp = File(target.parentFile, target.name + ".tmp")
         tmp.writeText(text)
         tmp.renameTo(target)
+    }
+
+    /** 桥版原子写:tmp 先建空文件设桥权限(0660)再写内容,改名后保持。 */
+    private fun writeTextAtomicRestricted(target: File, text: String) {
+        val tmp = File(target.parentFile, target.name + ".tmp")
+        runCatching { if (!tmp.exists()) tmp.createNewFile() }
+        restrictToOwner(tmp)
+        tmp.writeText(text)
+        tmp.renameTo(target)
+        restrictToOwner(target)
     }
 
     /** 与守护进程旧 renderTree 同格式的缩进文本版(窗口行 + 一行一个节点),便于直接看/grep。 */

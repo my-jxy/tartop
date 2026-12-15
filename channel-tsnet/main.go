@@ -800,11 +800,17 @@ func handleFile(w http.ResponseWriter, r *http.Request) {
 	fg := foregroundPackage(owner.Disp)
 	if _, hit := sensitiveApp(fg); hit || fg == "" {
 		_ = os.Remove(filepath.Join(mikaopBase, name))
+		_ = os.Remove(filepath.Join(treeBridgeDir(), name))
 		forgetFileOwner(name)
 		http.Error(w, `{"ok":false,"error":"sensitive_app"}`, http.StatusForbidden)
 		return
 	}
+	// 树产物读无障碍桥目录那份（App 属主 0660）；BASE 副本已收紧为
+	// shell 独占，App 进程读不到。截图仍在 BASE（守护进程写入即可读）。
 	path := filepath.Join(mikaopBase, name)
+	if isTree {
+		path = filepath.Join(treeBridgeDir(), name)
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		http.Error(w, `{"ok":false,"error":"not found"}`, http.StatusNotFound)

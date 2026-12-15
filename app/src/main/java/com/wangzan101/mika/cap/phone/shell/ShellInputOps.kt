@@ -148,44 +148,54 @@ internal fun ShellService.sendAsciiTextCounted(displayId: Int, taskId: Int, pack
     if (displayId <= Display.DEFAULT_DISPLAY || !ownDisplay(displayId) || taskId < 0 || !AsciiTextKeys.supports(text)) {
         return 0
     }
-    val (kcm, targetUid) = runCatching {
+    val kcm = runCatching {
         val task = tasksOn(displayId).firstOrNull() ?: return 0
         val top = TASK_INFO.getField("topActivity").get(task) as? ComponentName
         if (TASK_INFO.getField("taskId").getInt(task) != taskId || top?.packageName != packageName) {
             return 0
         }
-        val uid = if (Build.VERSION.SDK_INT >= 33) {
-            val user = TASK_INFO.getField("userId").getInt(task)
-            val pm = context.packageManager
-            (pm.javaClass.getMethod("getPackageUidAsUser", String::class.java, Int::class.java, Int::class.java)
-                .invoke(pm, packageName, 0, user) as Int).takeIf { it >= 0 } ?: return 0
-        } else null
-        KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD) to uid
+        KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
     }.getOrElse { return 0 }
 
+    // 按显示路由注入（事件带 displayId，系统投给该屏焦点窗口）：软键盘
+    // 打开时按键焦点在输入法窗口手里，按 App uid 定向注入会被系统拒
+    // （模拟器 Wi-Fi 密码框实测：定向注入大半被拒、只落零星几字）；
+    // 按显示路由则经输入法正常落进焦点框。防串屏靠逐字复核该屏顶部
+    // 任务仍是目标任务，任务一变立刻停。
     var typed = 0
     for (c in text) {
-        if (!ownDisplay(displayId) || (targetUid == null && topTaskId(displayId) != taskId)) return typed
+        if (!ownDisplay(displayId) || topTaskId(displayId) != taskId) return typed
         val events = kcm.getEvents(charArrayOf(c))?.takeIf { it.isNotEmpty() } ?: return typed
         var charSent = true
         for (event in events) {
             event.source = InputDevice.SOURCE_KEYBOARD
-            val sent = if (targetUid != null) injectTo(event, displayId, targetUid)
-                else inject(event, displayId, waitForFinish = true)
+            val sent = inject(event, displayId, waitForFinish = true)
             if (!sent) {
                 charSent = false
                 // 补发本字剩余的抬起事件收尾(修饰键不悬着);补发失败也无能为力
                 for (rest in events) {
                     if (rest.action == KeyEvent.ACTION_UP) {
                         rest.source = InputDevice.SOURCE_KEYBOARD
-                        if (targetUid != null) injectTo(rest, displayId, targetUid)
-                        else inject(rest, displayId, waitForFinish = true)
+                        inject(rest, displayId, waitForFinish = true)
                     }
                 }
                 break
             }
         }
-        if (!charSent) return typed
+        if (!charSent) {
+            // 首字就失败且一字未投递时，改走 shell 的 input -d text 按
+            // 显示定向整段投递，落地由调用方回读验证。已投递过前缀时
+            // 不走这条（整段重投会重复前缀）。文本含 % 时 input text
+            // 的 %s 转义会改义，跳过。
+            if (typed == 0 && !text.contains('%')) {
+                val escaped = text.replace(" ", "%s")
+                if (exec("input", "-d", "$displayId", "text", escaped) == 0) {
+                    Log.i(TAG, "ascii keys inject refused, input -d text fallback dispatched")
+                    return text.length
+                }
+            }
+            return typed
+        }
         typed++
         // 逐字节拍:同时间戳的按键事件连发会被输入分发/Compose 吞字
         // (2026-12-15 实证 rimet 打成 rmet),每字之间留处理间隔

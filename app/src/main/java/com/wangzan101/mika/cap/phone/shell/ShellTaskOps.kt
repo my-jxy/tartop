@@ -46,15 +46,22 @@ internal fun ShellService.tasksOn(displayId: Int): List<Any> {
     return tasks.filterNotNull().filter { displayField.getInt(it) == displayId }
 }
 
-/** 所有屏上的任务:带屏号的重载传 INVALID_DISPLAY 即不按屏过滤。 */
+/** 所有屏上的任务:带屏号的重载传 INVALID_DISPLAY 即不按屏过滤。
+ *  个别版本传 INVALID_DISPLAY 返回空表（模拟器 API 37 实测：虚拟屏
+ *  任务查不到、packageOfTask 回 null、ASCII 直输整段被跳过），空表时
+ *  退回三参重载取全部再用。 */
 internal fun ShellService.allTasks(): List<Any> {
     val methods = taskManager.javaClass.methods.filter { it.name == "getTasks" }
     val withDisplay = methods.firstOrNull { it.parameterTypes.size == 4 }
-    val tasks = if (withDisplay != null) {
+    var tasks = if (withDisplay != null) {
         withDisplay.invoke(taskManager, MAX_TASKS, false, false, Display.INVALID_DISPLAY)
     } else {
         methods.first { it.parameterTypes.size == 3 }.invoke(taskManager, MAX_TASKS, false, false)
     } as List<*>
+    if (tasks.isEmpty()) {
+        tasks = methods.firstOrNull { it.parameterTypes.size == 3 }
+            ?.invoke(taskManager, MAX_TASKS, false, false) as? List<*> ?: tasks
+    }
     return tasks.filterNotNull()
 }
 
@@ -62,6 +69,14 @@ internal fun ShellService.task(taskId: Int): Any? {
     val idField = TASK_INFO.getField("taskId")
     return allTasks().firstOrNull { idField.getInt(it) == taskId }
 }
+
+/** 指定屏顶部任务的包名（按屏查，不依赖 allTasks 的跨屏枚举）。 */
+internal fun ShellService.topPackage(displayId: Int): String? = runCatching {
+    val task = tasksOn(displayId).firstOrNull() ?: return null
+    listOf("topActivity", "baseActivity").firstNotNullOfOrNull {
+        (TASK_INFO.getField(it).get(task) as? ComponentName)?.packageName
+    }
+}.getOrNull()
 
 internal fun ShellService.sortAndMove(displayId: Int, keep: Array<String>?, close: Array<String>?): Sorting {
     val closed = ArrayList<String>()

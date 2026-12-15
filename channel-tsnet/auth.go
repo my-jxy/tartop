@@ -702,20 +702,35 @@ func treeFilePackages(path string) ([]string, error) {
 	return out, nil
 }
 
+// treeBridgeDir 返回无障碍桥目录（App 专属外部目录的 bridge/，与通道桥
+// mikaop-bridge 同级）。树结果由无障碍服务写在这里（0660，App 属主），
+// 通道复核与 /file 读这份；守护进程同步到 BASE 的副本已收紧为 shell
+// 独占（0600），App 进程读不到，不能再拿 BASE 副本做复核数据源。
+func treeBridgeDir() string {
+	if v := os.Getenv("TS_BRIDGE_DIR"); v != "" {
+		return filepath.Join(filepath.Dir(v), "bridge")
+	}
+	return mikaopBase
+}
+
 // verifyTreeArtifacts tree 执行后复核真实树文件：任一节点包名命中禁区，
 // 删除树产物并拒绝（防 top 竞态：检查时非敏感、读树瞬间切到敏感应用）。
 // 返回 (命中包名, 是否放行)；读不到树文件视为复核失败，拒绝并清理。
 func verifyTreeArtifacts(disp string) (string, bool) {
-	jsonPath := filepath.Join(mikaopBase, "tree-"+disp+".json")
+	jsonPath := filepath.Join(treeBridgeDir(), "tree-"+disp+".json")
 	pkgs, err := treeFilePackages(jsonPath)
 	if err != nil {
 		_ = os.Remove(jsonPath)
+		_ = os.Remove(filepath.Join(treeBridgeDir(), "tree-"+disp+".txt"))
+		_ = os.Remove(filepath.Join(mikaopBase, "tree-"+disp+".json"))
 		_ = os.Remove(filepath.Join(mikaopBase, "tree-"+disp+".txt"))
 		return "", false
 	}
 	for _, p := range pkgs {
 		if _, hit := sensitiveApp(p); hit {
 			_ = os.Remove(jsonPath)
+			_ = os.Remove(filepath.Join(treeBridgeDir(), "tree-"+disp+".txt"))
+			_ = os.Remove(filepath.Join(mikaopBase, "tree-"+disp+".json"))
 			_ = os.Remove(filepath.Join(mikaopBase, "tree-"+disp+".txt"))
 			return p, false
 		}

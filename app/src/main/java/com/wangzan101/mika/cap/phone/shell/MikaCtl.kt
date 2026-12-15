@@ -92,8 +92,10 @@ object MikaCtl {
     private const val RAW_CAPTURE_MAX_BYTES = 128 * 1024 * 1024
     // 配方内一切等待的钳制上限(与 waitfor 命令同口径):配方写再大的 timeoutMs/postMs 也只等这么久。
     private const val RECIPE_WAIT_MAX_MS = 300_000L
-    // 复审修复：配方总时长上限。单项等待已钳制，但步数×单项仍可占单线程
-    // 守护进程数小时；总时长超限在步间停步报错（退出码 1），不静默跑下去。
+    // 复审修复：配方步间总时长上限。单项等待已钳制，但步数×单项仍可占
+    // 单线程守护进程数小时；每步开始前查已耗总时长，超限停步报错
+    // （退出码 1）。这是步间上限：单步执行中不中断，实际总时长最多
+    // 超出一步的时长（单步等待另有 RECIPE_WAIT_MAX_MS 钳制）。
     private const val RECIPE_TOTAL_MAX_MS = 1_800_000L
     @Volatile private var previewRunning = true
     @Volatile private var previewFinalClosed = false
@@ -216,6 +218,33 @@ object MikaCtl {
         }.onFailure { log("watchdog: am broadcast failed: ${it.message}") }
     }
 
+    @Volatile private var lastBridgeSweepMs = 0L
+
+    /** 桥结果残留清扫：输入桥超时后迟到的结果文件可能带着 text_after
+     *  明文持久留存；每分钟扫一遍桥目录，擦除 60 秒前结果文件里的
+     *  text_after 并收紧权限（读完即擦是主路径，这里是超时兜底）。 */
+    private fun sweepBridgeResults() {
+        val now = System.currentTimeMillis()
+        if (now - lastBridgeSweepMs < 60_000L) return
+        lastBridgeSweepMs = now
+        val pkg = appPackage ?: return
+        val bridge = File("/sdcard/Android/data/$pkg/files/bridge")
+        val files = bridge.listFiles { f -> f.name.startsWith("tree-") && f.name.endsWith(".json") } ?: return
+        for (f in files) {
+            if (now - f.lastModified() < 60_000L) continue
+            runCatching {
+                val raw = f.readText()
+                if (raw.contains("\"text_after\"")) {
+                    val redacted = JSONObject(raw)
+                    redacted.remove("text_after")
+                    f.writeText(redacted.toString())
+                    restrictBridgePair(f)
+                    log("bridge sweep: redacted stale text_after in ${f.name}")
+                }
+            }
+        }
+    }
+
     private fun pollLoop() {
         while (true) {
             try {
@@ -225,6 +254,7 @@ object MikaCtl {
                 // 守护进程同轮询执行；resp 回写主目录（App 能读、SELinux 只挡写）。
                 bridgeDir()?.let { bd -> pollReqDir(File(bd, "req"), isBridge = true) }
                 watchdogTick()
+                sweepBridgeResults()
             } catch (t: Throwable) {
                 Log.e(TAG, "poll failed", t)
             }
@@ -301,6 +331,45 @@ object MikaCtl {
 
     private fun writeTextAtomic(target: File, text: String, tmpTag: String) =
         writeBytesAtomic(target, text.toByteArray(Charsets.UTF_8), tmpTag)
+
+    /**
+     * 桥文件权限:属主+组读写、清 other 位(0660)。桥两端是不同身份
+     * (守护进程 shell 写请求/App 读,App 写结果/shell 读),FUSE 层
+     * shell 写的文件属主不是 App,0600 会让 App 读请求 EACCES、桥全断
+     * (模拟器实测)。组位是 FUSE 存储组(ext_data_rw),桥两端都在此组
+     * 下访问;第三方 App 被分区存储的目录隔离挡在桥目录外。守护进程
+     * 独占的文件(BASE 副本、录制草稿)仍用 restrictToOwner 的 0600。
+     */
+    private fun restrictBridgePair(f: File) {
+        runCatching { android.system.Os.chmod(f.absolutePath, 0b110110000) }
+    }
+
+    /** 桥版原子写:tmp 先建空文件设桥权限再写内容,改名后保持桥权限。 */
+    private fun writeTextAtomicBridgePair(target: File, text: String, tmpTag: String) {
+        val tmp = File(target.parentFile, target.name + ".$tmpTag.tmp")
+        runCatching { if (!tmp.exists()) tmp.createNewFile() }
+        restrictBridgePair(tmp)
+        tmp.writeBytes(text.toByteArray(Charsets.UTF_8))
+        if (!tmp.renameTo(target)) {
+            runCatching { target.delete() }
+            if (!tmp.renameTo(target)) log("bridge atomic write rename failed: ${target.name}")
+        }
+        restrictBridgePair(target)
+    }
+
+    /** 属主独占版原子写：tmp 先建空文件收紧权限再写内容，改名后目标文件
+     *  自始至终属主独占，不依赖写后补收紧（守护进程独占文件用）。 */
+    private fun writeTextAtomicRestricted(target: File, text: String, tmpTag: String) {
+        val tmp = File(target.parentFile, target.name + ".$tmpTag.tmp")
+        runCatching { if (!tmp.exists()) tmp.createNewFile() }
+        restrictToOwner(tmp)
+        tmp.writeBytes(text.toByteArray(Charsets.UTF_8))
+        if (!tmp.renameTo(target)) {
+            runCatching { target.delete() }
+            if (!tmp.renameTo(target)) log("restricted atomic write rename failed: ${target.name}")
+        }
+        restrictToOwner(target)
+    }
 
     /** App 专属外部目录里的预览镜像目录;App 读自己目录不需要任何权限,是预览 Activity 的主读源。 */
     private fun previewExtDir(): File? {
@@ -1163,15 +1232,12 @@ object MikaCtl {
             .put("action", action)
         if (text != null) req.put("text", text)
         if (replace) req.put("replace", true)
+        val reqFile = File(bridge, "tree-request.json")
         runCatching {
             bridge.mkdirs()
-            val reqFile = File(bridge, "tree-request.json")
-            writeTextAtomic(reqFile, req.toString(), "tree")
-            // 复审修复：请求含输入文本明文，不再全局可读。桥目录在 App 专属
-            // 外部目录，shell 写、App 进程读；属主独占在 FUSE 模拟存储上对
-            // 同目录访问不构成障碍（模拟器已验桥路通），全局可读位去掉。
-            reqFile.setReadable(true, true)
-            reqFile.setWritable(true, true)
+            // 复审修复：请求含输入文本明文，写入即桥权限（0660，清 other
+            // 位），不再只 setReadable(true,true) 补 owner 位。
+            writeTextAtomicBridgePair(reqFile, req.toString(), "tree")
         }.onFailure { return null }
         val resultFile = File(bridge, "tree-$displayId.json")
         val deadline = System.currentTimeMillis() + 4000
@@ -1193,19 +1259,45 @@ object MikaCtl {
             Thread.sleep(15)
         }
         log("bridge input action timeout: action=$action displayId=$displayId")
+        // 超时残留清理：撤掉未被消费的请求；结果若已迟到落盘，擦除其中
+        // text_after 明文，不让输入文本在桥文件里持久留存（pollLoop 另有
+        // 周期清扫兜底迟到更久的结果）。
+        runCatching { if (reqFile.exists()) reqFile.delete() }
+        runCatching {
+            val raw = resultFile.readText()
+            if (raw.contains(requestId)) {
+                val redacted = JSONObject(raw)
+                redacted.remove("text_after")
+                resultFile.writeText(redacted.toString())
+                restrictBridgePair(resultFile)
+            }
+        }
         return null
     }
 
     /** 落地判定:焦点框文本包含期望文本;密码框文本不可读,以动作 ok 且
-     *  code=ok 且回读长度≥期望长度为准(setText 对密码框已跳过并回
+     *  code=ok 且回读长度扣基线后≥期望长度为准(setText 对密码框已跳过并回
      *  password_skip_settext;只看 ok 会把「按键前缀没落地、只粘了后半段」
-     *  误判成功——2026-12-15 真机 Wi-Fi 密码框实证 11 字只落 8 字)。 */
-    private fun inputLanded(result: JSONObject?, expected: String): Boolean {
+     *  误判成功——2026-12-15 真机 Wi-Fi 密码框实证 11 字只落 8 字)。
+     *  [pwBaseline] 为输入前框内长度:-1=未知。基线已知时判
+     *  len>=pwBaseline+expected(不扣基线会让「基线 5 字+落 8/11 字」
+     *  的误判复活);基线未知时退回 len>=expected 的弱判定并记日志;
+     *  len<0(读不到长度)不可判定,一律判未落地,不直接放行。 */
+    private fun inputLanded(result: JSONObject?, expected: String, pwBaseline: Int = -1): Boolean {
         if (result == null) return false
         if (result.optBoolean("is_password")) {
             if (!result.optBoolean("ok") || result.optString("code") != "ok") return false
             val len = result.optInt("text_after_len", -1)
-            return len < 0 || len >= expected.length
+            if (len < 0) {
+                log("inputLanded: password length unreadable, treating as not landed")
+                return false
+            }
+            return if (pwBaseline >= 0) {
+                len >= pwBaseline + expected.length
+            } else {
+                log("inputLanded: password baseline unknown, weak check len=$len expected=${expected.length}")
+                len >= expected.length
+            }
         }
         val after = result.optString("text_after", "")
         return after.contains(expected)
@@ -1215,19 +1307,43 @@ object MikaCtl {
         requireDisplay(displayId)
         val text = String(Base64.decode(base64, Base64.DEFAULT), Charsets.UTF_8)
         val taskId = service.topTaskId(displayId)
-        val pkg = if (taskId >= 0) service.packageOfTask(taskId) else null
+        // packageOfTask 跨屏枚举在个别版本查不到虚拟屏任务（模拟器实测
+        // 回 null、ASCII 直输整段被跳过）：按屏直查顶部包名兜底。
+        val pkg = if (taskId >= 0) service.packageOfTask(taskId) ?: service.topPackage(displayId) else null
+        if (taskId < 0 || pkg == null) log("type: ascii keys skipped taskId=$taskId pkg=$pkg")
         // 焦点先行:没有焦点输入框时按键与粘贴全打空(2026-12-15 作用域
         // 搜索框实证:点按没拿到焦点,keys 报投递成功但文字没落地)。
         // 桥能确认无焦点时先经无障碍给可编辑节点上焦点再输入。
-        val focusCheck = bridgeInputAction(displayId, "focusedText")
+        var focusCheck = bridgeInputAction(displayId, "focusedText")
+        // 点按后无障碍焦点注册有延迟：首查无焦点时先轮询等它落地，
+        // 否则 focusEditable 会把焦点抢到第一个可编辑节点（如 Wi-Fi
+        // 页的 SSID 框），基线也跟着抓错（模拟器 Wi-Fi 密码框实测）。
+        if (focusCheck?.optString("code") == "no_focused_input") {
+            for (i in 0 until 4) {
+                Thread.sleep(300)
+                val retry = bridgeInputAction(displayId, "focusedText")
+                if (retry != null && retry.optString("code") != "no_focused_input") {
+                    focusCheck = retry
+                    break
+                }
+            }
+        }
         // 密码框基线长度：输入前框内已有长度（-1=未知/非密码框）。
         // 部分落地恢复只在基线为 0 时做（清空重粘不会毁用户已有文本）。
         var pwBaseline = if (focusCheck?.optBoolean("is_password") == true) focusCheck.optInt("text_after_len", -1) else -1
+        // 非密码框输入前文本基线：回退粘贴前用回读与基线比对实证零落地，
+        // 不再靠「setText ok=false 推定没落地」。null=基线未知（桥不可用）。
+        var baselineText: String? = if (focusCheck != null && !focusCheck.optBoolean("is_password")) {
+            focusCheck.optString("text_after", "")
+        } else null
         if (focusCheck != null && focusCheck.optString("code") == "no_focused_input") {
             val focused = bridgeInputAction(displayId, "focusEditable")
             // 复审修复：只记 ok/code/文本长度，不记结果 JSON 原文（含 text_after 焦点框文本）
             log("type: focusEditable ok=${focused?.optBoolean("ok")} code=${focused?.optString("code")} textAfterLen=${focused?.optInt("text_after_len", -1)}")
             if (focused?.optBoolean("is_password") == true) pwBaseline = focused.optInt("text_after_len", -1)
+            if (focused != null && !focused.optBoolean("is_password") && focused.has("text_after")) {
+                baselineText = focused.optString("text_after", "")
+            }
             if (focused != null && !focused.optBoolean("ok")) {
                 // 无障碍 FOCUS/CLICK 没把焦点注册上时(SearchView 实测),
                 // 按可编辑节点坐标真点一次,输入焦点走触摸路落地
@@ -1246,20 +1362,39 @@ object MikaCtl {
         var pasteText = text
         var replaceAll = false
         var expectFull = text
+        if (!text.all { it.code in 0x20..0x7E }) log("type: non-ascii text (${text.length} chars), using setText/paste path")
         if (text.all { it.code in 0x20..0x7E } && taskId >= 0 && pkg != null) {
             val typed = service.sendAsciiTextCounted(displayId, taskId, pkg, text)
+            if (typed == 0) log("ascii keys dispatched 0/${text.length} (taskId=$taskId pkg=$pkg), falling back to paste/setText")
             if (typed == text.length) {
                 // 投递≠落地:焦点丢了时按键全打空。回读焦点框确认,没落地
                 // 就整段走下面的粘贴/设文本路(此时框里没有这段文本,不会重复)。
                 val check = bridgeInputAction(displayId, "focusedText")
-                if (check == null || inputLanded(check, text)) {
+                if (check == null || inputLanded(check, text, pwBaseline)) {
                     return okJson("displayId" to displayId, "method" to "keys", "code" to AsciiTextKeys.DISPATCHED, "chars" to text.length)
                 }
                 log("ascii keys dispatched but not landed, falling back to paste/setText")
-                replaceAll = true
-                // 全投递未落地：框里没有这段文本，后续整段设文本/粘贴，
-                // 不能按 typed 切后半段（切完是空串，等于什么都不补）。
-                pasteText = text
+                if (check.optBoolean("is_password")) {
+                    // 密码框:replaceAll 只影响粘贴路选择,部分/零落地由下方
+                    // prePaste 按基线长度分流(基线>0 部分落地拒绝、基线0 清空恢复)
+                    replaceAll = true
+                    pasteText = text
+                } else {
+                    // 非密码框按回读与输入前基线分流:整段 replace 会把用户
+                    // 原有文本抹掉(模拟器 plain 框实证:基线 12345678 被
+                    // replace 成 abcdef 还报成功),只许修到「基线+全文」。
+                    val cur = check.optString("text_after", "")
+                    val base = baselineText
+                    when {
+                        base == null && cur.isEmpty() -> { replaceAll = true; pasteText = text }
+                        base == null -> {
+                            log("type aborted: keys dispatched, baseline unknown and field non-empty (curLen=${cur.length})")
+                            return errorJson("type failed: cannot verify baseline after keys dispatch")
+                        }
+                        cur == base -> { replaceAll = false; pasteText = text } // 零落地实证:追加
+                        else -> { replaceAll = true; pasteText = base + text } // 部分落地:修到基线+全文
+                    }
+                }
             }
             if (typed in 1 until text.length) pasteText = text.substring(typed)
             // 复审修复：部分投递（typed 在 1..len-1）落地判定验全文而非后半段，
@@ -1280,26 +1415,68 @@ object MikaCtl {
         // 顺序:先无障碍设文本(不依赖剪贴板,模拟器剪贴板授权失败时
         // 旧顺序会在 setClipText 处硬失败,2026-12-15 模拟器实证),
         // 再剪贴板粘贴,最后 Ctrl+V。
-        // ASCII 直输丢字时框里留残字:整段替换而非追加,免得叠成 rmetrimet
+        // ASCII 直输丢字时框里留残字:按基线修到「基线+全文」而非追加,
+        // 免得叠成 rmetrimet,也不抹用户原有文本(见上方分流)
         val setText = bridgeInputAction(displayId, "setTextFocused", pasteText, replace = replaceAll)
-        if (inputLanded(setText, expectFull)) {
+        if (inputLanded(setText, expectFull, pwBaseline)) {
             return okJson("displayId" to displayId, "method" to "a11y_settext", "chars" to text.length)
         }
-        // 复审修复：回退粘贴前确认零落地。setText 部分落地（框里已有残字）
-        // 时再整段粘贴会叠字且 contains 误报成功；先回读框内文本，
-        // 有残字且未整段落地时不再回退，如实报错让调用方处理。
-        val prePaste = bridgeInputAction(displayId, "focusedText")
-        if (prePaste != null && !prePaste.optBoolean("is_password")) {
-            val cur = prePaste.optString("text_after", "")
-            // setText 报 ok 却未整段落地=部分落地；replaceAll 时框里残字同理。
-            // setText 明确失败（ok=false）时框内是用户原有文本，粘贴追加安全。
-            val partialRisk = replaceAll || (setText?.optBoolean("ok") == true)
-            if (partialRisk && cur.isNotEmpty() && !cur.contains(expectFull)) {
-                log("type aborted: partial landing detected, not falling back to paste (curLen=${cur.length})")
-                return errorJson("type failed: partial text landed, refusing paste fallback to avoid duplication")
+        // 复审修复：回退粘贴前以回读实证零落地。setText 部分落地（框里已有
+        // 残字）时再整段粘贴会叠字且 contains 误报成功；回读框内文本与
+        // 输入前基线比对：与基线一致=零落地实证，粘贴追加安全；与基线
+        // 不一致且未整段落地=部分落地，不再回退，如实报错让调用方处理。
+        // 基线未知（桥不可用）时退回旧启发式并在日志标注为推定。
+        var prePaste = bridgeInputAction(displayId, "focusedText")
+        // 密码框长度读不到多为焦点注册延迟：轮询几次再判不可判定
+        if (prePaste != null && prePaste.optBoolean("is_password") && prePaste.optInt("text_after_len", -1) < 0) {
+            for (i in 0 until 3) {
+                Thread.sleep(300)
+                val retry = bridgeInputAction(displayId, "focusedText")
+                if (retry != null && retry.optInt("text_after_len", -1) >= 0) {
+                    prePaste = retry
+                    break
+                }
             }
+        }
+        if (prePaste != null && prePaste.optBoolean("is_password")) {
+            val len = prePaste.optInt("text_after_len", -1)
+            if (inputLanded(prePaste, expectFull, pwBaseline)) {
+                return okJson("displayId" to displayId, "method" to "a11y_settext", "chars" to text.length)
+            }
+            if (pwBaseline >= 0 && len > pwBaseline) {
+                // 已有部分字落地：基线 0 走下方清空恢复；基线>0 清空会毁
+                // 用户已有文本，如实报错不叠字。
+                if (pwBaseline > 0) {
+                    log("type aborted: password partial landing with baseline=$pwBaseline len=$len, refusing paste fallback")
+                    return errorJson("type failed: partial text landed in password field, refusing paste fallback to avoid duplication")
+                }
+                return passwordClearRePaste(displayId, text)
+            }
+            if (len < 0) {
+                log("type aborted: password length unreadable before paste fallback")
+                return errorJson("type failed: cannot verify password field state before paste fallback")
+            }
+            // len==pwBaseline：零落地回读实证，继续粘贴路径
+        } else if (prePaste != null) {
+            val cur = prePaste.optString("text_after", "")
             if (cur.contains(expectFull)) {
                 return okJson("displayId" to displayId, "method" to "a11y_settext", "chars" to text.length)
+            }
+            val base = baselineText
+            val partial = if (base != null) {
+                // replaceAll 时 setText 应整段替换：框内与基线不同且未整段
+                // 落地即部分落地；追加模式同理（框内被改动过）。
+                cur != base
+            } else {
+                // 基线未知：退回推定（setText 报 ok 或 replaceAll 时有残字
+                // 视为部分落地），日志标注推定，不冒充实证。
+                val risk = replaceAll || (setText?.optBoolean("ok") == true)
+                if (risk && cur.isNotEmpty()) log("type: zero-landing check is inferred (no baseline), curLen=${cur.length}")
+                risk && cur.isNotEmpty()
+            }
+            if (partial) {
+                log("type aborted: partial landing detected, not falling back to paste (curLen=${cur.length})")
+                return errorJson("type failed: partial text landed, refusing paste fallback to avoid duplication")
             }
         }
         val set = service.setClipText(pasteText)
@@ -1308,9 +1485,54 @@ object MikaCtl {
             Thread.sleep(30)
             if (!replaceAll) {
                 val pasted = bridgeInputAction(displayId, "pasteFocused")
-                if (inputLanded(pasted, expectFull)) {
+                if (inputLanded(pasted, expectFull, pwBaseline)) {
                     scheduleClipRestore()
                     return okJson("displayId" to displayId, "method" to "a11y_paste", "chars" to text.length)
+                }
+                // 复审修复：paste→Ctrl+V 之间同样要回读确认。paste 部分落地
+                // （框里已有残字）时再 Ctrl+V 整段会叠字且 contains 误报；
+                // 回读实证零落地才放行 Ctrl+V，部分落地如实报错（密码框
+                // 基线 0 走清空恢复）。pasted==null 是桥不可用、paste 根本
+                // 没执行，Ctrl+V 是唯一路径，放行后靠下方终验兜底。
+                if (pasted != null) {
+                    var afterPaste = bridgeInputAction(displayId, "focusedText")
+                    if (afterPaste != null && afterPaste.optBoolean("is_password") && afterPaste.optInt("text_after_len", -1) < 0) {
+                        for (i in 0 until 3) {
+                            Thread.sleep(300)
+                            val retry = bridgeInputAction(displayId, "focusedText")
+                            if (retry != null && retry.optInt("text_after_len", -1) >= 0) {
+                                afterPaste = retry
+                                break
+                            }
+                        }
+                    }
+                    if (afterPaste != null && inputLanded(afterPaste, expectFull, pwBaseline)) {
+                        scheduleClipRestore()
+                        return okJson("displayId" to displayId, "method" to "a11y_paste", "chars" to text.length)
+                    }
+                    if (afterPaste != null && afterPaste.optBoolean("is_password")) {
+                        val len = afterPaste.optInt("text_after_len", -1)
+                        if (pwBaseline >= 0 && len > pwBaseline) {
+                            if (pwBaseline == 0) return passwordClearRePaste(displayId, text)
+                            log("type aborted: password partial paste with baseline=$pwBaseline len=$len, refusing Ctrl+V fallback")
+                            return errorJson("type failed: partial text landed in password field, refusing Ctrl+V fallback to avoid duplication")
+                        }
+                        if (len < 0) {
+                            log("type aborted: password length unreadable after paste, refusing Ctrl+V fallback")
+                            return errorJson("type failed: cannot verify password field state after paste")
+                        }
+                        // len==pwBaseline：零落地实证，放行 Ctrl+V
+                    } else if (afterPaste != null) {
+                        val cur = afterPaste.optString("text_after", "")
+                        // 参考文本：输入前基线优先，其次 setText 后回读；
+                        // 两者皆无时 paste 报 ok 却未整段落地按部分落地处理。
+                        val ref = baselineText ?: prePaste?.optString("text_after")
+                        val partial = if (ref != null) cur != ref else pasted.optBoolean("ok") && cur.isNotEmpty()
+                        if (partial) {
+                            log("type aborted: partial paste detected, refusing Ctrl+V fallback (curLen=${cur.length})")
+                            return errorJson("type failed: partial text landed, refusing Ctrl+V fallback to avoid duplication")
+                        }
+                    }
                 }
             }
         } else {
@@ -1325,28 +1547,36 @@ object MikaCtl {
             // 桥不可用时无法验落地,退回旧口径报投递结果,不假装验过
             return okJson("displayId" to displayId, "method" to "paste_unverified", "code" to paste, "chars" to text.length)
         }
-        if (inputLanded(check, expectFull)) {
+        if (inputLanded(check, expectFull, pwBaseline)) {
             return okJson("displayId" to displayId, "method" to "paste", "code" to paste, "chars" to text.length)
         }
         // 密码框部分落地恢复：基线为 0 时清空（Ctrl+A+Delete）后整段粘贴再验长，
         // 避免「前缀没落地只剩后半段」被报失败后调用方重打叠字。
         if (check.optBoolean("is_password") && pwBaseline == 0) {
-            log("password partial landing (len=${check.optInt("text_after_len", -1)}/${text.length}), clearing and re-pasting full text")
-            service.injectCtrlKey(displayId, KeyEvent.KEYCODE_A)
-            Thread.sleep(80)
-            service.injectKey(displayId, KeyEvent.KEYCODE_DEL)
-            Thread.sleep(80)
-            if (service.setClipText(text) == 0) {
-                scheduleClipRestore()
-                Thread.sleep(30)
-                val repasted = bridgeInputAction(displayId, "pasteFocused")
-                if (repasted != null && repasted.optInt("text_after_len", -1) == text.length) {
-                    scheduleClipRestore()
-                    return okJson("displayId" to displayId, "method" to "password_recovery_paste", "chars" to text.length)
-                }
-            }
+            return passwordClearRePaste(displayId, text)
         }
         log("type failed: text not landed displayId=$displayId chars=${text.length} focusedLen=${check.optString("text_after", "").length}")
+        return errorJson("type failed: text not landed in focused field")
+    }
+
+    /** 密码框基线 0 部分落地恢复：清空后整段粘贴，扣基线验长（基线 0 时
+     *  即 len>=text.length）。只许基线 0 调用，清空不会毁用户已有文本。 */
+    private fun passwordClearRePaste(displayId: Int, text: String): String {
+        log("password partial landing, clearing and re-pasting full text (chars=${text.length})")
+        service.injectCtrlKey(displayId, KeyEvent.KEYCODE_A)
+        Thread.sleep(80)
+        service.injectKey(displayId, KeyEvent.KEYCODE_DEL)
+        Thread.sleep(80)
+        if (service.setClipText(text) == 0) {
+            scheduleClipRestore()
+            Thread.sleep(30)
+            val repasted = bridgeInputAction(displayId, "pasteFocused")
+            if (inputLanded(repasted, text, 0)) {
+                scheduleClipRestore()
+                return okJson("displayId" to displayId, "method" to "password_recovery_paste", "chars" to text.length)
+            }
+        }
+        log("type failed: password recovery paste did not land displayId=$displayId chars=${text.length}")
         return errorJson("type failed: text not landed in focused field")
     }
 
@@ -1389,11 +1619,10 @@ object MikaCtl {
         runCatching {
             bridge.mkdirs()
             val reqFile = File(bridge, "tree-request.json")
-            writeTextAtomic(reqFile, req.toString(), "tree")
-            // 服务以 App 身份读这份请求:FUSE 上文件属主是 shell 时 App 可能读不到,
-            // 放宽读写兜底(与服务写结果文件时 setReadable 同理)
-            reqFile.setReadable(true, false)
-            reqFile.setWritable(true, false)
+            // 复审修复：与输入桥同口径，请求文件写入即桥权限（0660），
+            // 不再全局放宽。0600 会让 App 读请求 EACCES（模拟器实测），
+            // 故桥文件用组位而非属主独占，见 restrictBridgePair。
+            writeTextAtomicBridgePair(reqFile, req.toString(), "tree")
         }.onFailure { throw TreeException("write tree request failed: ${it.message}") }
         log("tree request written: bridge=" + bridge.absolutePath + " requestId=$requestId displayId=$displayId svcPid=$svcPid")
         val resultFile = File(bridge, "tree-$displayId.json")
@@ -1435,13 +1664,15 @@ object MikaCtl {
         val pkg = appPackage ?: return errorJson("mika app package not found")
         val bridge = File("/sdcard/Android/data/$pkg/files/bridge")
         val jsonOut = File(BASE, "tree-$displayId.json")
-        writeTextAtomic(jsonOut, text, "tree")
-        jsonOut.setReadable(true, false)
+        // 树 JSON 含界面文本，同步副本同样属主独占（电脑侧以 shell 身份读）
+        writeTextAtomicRestricted(jsonOut, text, "tree")
         val txtOut = File(BASE, "tree-$displayId.txt")
         val txt = runCatching { File(bridge, "tree-$displayId.txt").readText() }.getOrNull()
         // txt 一般由服务一并写回;万一缺失,用同一份 JSON 按同格式现渲染
-        if (txt != null) writeTextAtomic(txtOut, txt, "tree") else txtOut.writeText(renderTree(json))
-        txtOut.setReadable(true, false)
+        if (txt != null) writeTextAtomicRestricted(txtOut, txt, "tree") else {
+            txtOut.writeText(renderTree(json))
+            restrictToOwner(txtOut)
+        }
         val winCount = json.optJSONArray("windows")?.length() ?: 0
         // 响应带真实包名数据（S1）：packages 为树内全部节点包名，foregroundPackage
         // 为活动/焦点窗口根包名，供通道侧做敏感复核，不再只有文件路径。
@@ -1528,14 +1759,28 @@ object MikaCtl {
         return if (pkg in list) pkg else null
     }
 
-    /** type 参数归一：已是合法 base64 的单 token 原样传；多 token 拼回原文再编码。 */
+    /** type 参数归一：契约调用方（phone.sh/run.py/配方）传标准 base64；
+     *  单 token 只有解码成功、重编码与原文逐字一致（带填充的规范形式）
+     *  且解出合法 UTF-8 时才按已编码原样传，否则按明文编码——只判
+     *  「能解码」会把恰好落在 base64 字母表里的明文（如密码
+     *  12345678abc）误当编码解成乱码，静默输入错误文本（模拟器
+     *  Wi-Fi 密码框回归实证）。多 token 拼回原文再编码。 */
     private fun typeArgB64(tokens: List<String>): String {
         val rest = tokens.drop(2)
         if (rest.size == 1) {
-            val ok = runCatching {
-                Base64.decode(rest[0], Base64.DEFAULT); true
+            val asB64 = runCatching {
+                val bytes = Base64.decode(rest[0], Base64.DEFAULT)
+                val canonical = Base64.encodeToString(bytes, Base64.NO_WRAP) == rest[0]
+                val utf8 = runCatching {
+                    Charsets.UTF_8.newDecoder()
+                        .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                        .decode(java.nio.ByteBuffer.wrap(bytes))
+                    true
+                }.getOrDefault(false)
+                canonical && utf8
             }.getOrDefault(false)
-            if (ok) return rest[0]
+            if (asB64) return rest[0]
         }
         return Base64.encodeToString(rest.joinToString(" ").toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
     }
@@ -2479,7 +2724,7 @@ object MikaCtl {
                 val idx = i + 1
                 if (idx < fromStep) continue
                 if (run.nowMs() > RECIPE_TOTAL_MAX_MS) {
-                    throw RecipeStepFail(idx, "配方总时长超过上限 ${RECIPE_TOTAL_MAX_MS / 1000}s，步间停步（防单线程守护进程被长配方占死）")
+                    throw RecipeStepFail(idx, "配方步间总时长超过上限 ${RECIPE_TOTAL_MAX_MS / 1000}s，步间停步（防单线程守护进程被长配方占死；单步执行中不中断）")
                 }
                 val step = steps.optJSONObject(i)
                     ?: throw RecipeStepFail(idx, "步骤不是 JSON 对象")

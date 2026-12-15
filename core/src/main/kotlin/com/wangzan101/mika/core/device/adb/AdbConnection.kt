@@ -103,9 +103,11 @@ class AdbConnection private constructor(
                         }
                     }
                     AdbMessage.WRTE -> if (s != null) {
-                        // 队列满=消费方停读或对端异常：关流并停连接，不阻塞读循环堆积内存
+                        // 队列满=消费方停读或对端异常：标记溢出并关流，消费方
+                        // read() 抛 IOException（不把截断数据伪装成正常 EOF），
+                        // 不阻塞读循环堆积内存。
                         if (!s.incoming.offer(m.data)) {
-                            s.remoteClosed()
+                            s.markOverflow()
                             streams.remove(s.localId)
                             send(AdbMessage(AdbMessage.CLSE, s.localId, s.remoteId))
                         } else {
@@ -132,10 +134,14 @@ class AdbConnection private constructor(
         internal val opened = CompletableFuture<Boolean>()
         internal val acks = Semaphore(0)
         // 复审修复：队列有界。adbd 异常狂发 WRTE 而消费方停读时，无界队列
-        // 会把守护进程内存吃光；满时读循环关流报错，不静默堆积。
+        // 会把守护进程内存吃光；满时读循环标记溢出关流，read() 抛
+        // IOException，不静默堆积、也不把截断数据伪装成正常 EOF。
         internal val incoming = LinkedBlockingQueue<ByteArray>(INCOMING_CAPACITY)
         @Volatile private var remoteGone = false
         @Volatile private var localClosed = false
+        // 溢出标志：置位后 read() 在排空到 EOF 处抛 IOException，
+        // readAll() 因此不会把截断数据当完整结果返回。
+        @Volatile private var overflowed = false
 
         fun read(): ByteArray? {
             // 复审修复：读带超时。分片 poll 检查流/连接关闭，空闲超过
@@ -146,21 +152,32 @@ class AdbConnection private constructor(
                 if (b != null) {
                     if (b === EOF) {
                         incoming.offer(EOF)
+                        if (overflowed) throw IOException("adb stream incoming overflow (queue full, data truncated)")
                         return null
                     }
                     return b
                 }
-                if (remoteGone || localClosed || closed) return null
+                if (remoteGone || localClosed || closed) {
+                    if (overflowed) throw IOException("adb stream incoming overflow (queue full, data truncated)")
+                    return null
+                }
                 if (System.currentTimeMillis() > deadline) {
                     throw IOException("adb stream read idle timeout (${READ_IDLE_TIMEOUT_MS}ms)")
                 }
             }
         }
 
-        /** 读到对方关闭为止。 */
+        /** 读到对方关闭为止。累积总量超 [READ_ALL_MAX_BYTES] 抛 IOException，
+         *  不拿无界缓冲换 OOM（短命令输出远小于此上限）。 */
         fun readAll(): ByteArray {
             val out = ByteArrayOutputStream()
-            while (true) out.write(read() ?: return out.toByteArray())
+            while (true) {
+                val b = read() ?: return out.toByteArray()
+                if (out.size() + b.size > READ_ALL_MAX_BYTES) {
+                    throw IOException("adb stream readAll exceeds cap ($READ_ALL_MAX_BYTES bytes)")
+                }
+                out.write(b)
+            }
         }
 
         fun readText(): String = readAll().toString(Charsets.UTF_8)
@@ -201,7 +218,22 @@ class AdbConnection private constructor(
             remoteGone = true
             opened.complete(false)
             acks.release()
-            // 队列有界后 put 可能阻塞关流路径：清掉积压再放 EOF
+            // 正常关闭：不清空积压，消费方先读完已入队数据再见 EOF；
+            // 队列满放不进 EOF 说明数据已积压到溢出量级，按溢出处理
+            // （清队列放 EOF，read() 抛错，不伪装完整结果）。
+            if (!incoming.offer(EOF)) {
+                overflowed = true
+                incoming.clear()
+                incoming.offer(EOF)
+            }
+        }
+
+        /** 入站队列溢出：数据已被丢弃，标记后 read() 抛 IOException。 */
+        internal fun markOverflow() {
+            overflowed = true
+            remoteGone = true
+            opened.complete(false)
+            acks.release()
             incoming.clear()
             incoming.offer(EOF)
         }
@@ -220,9 +252,12 @@ class AdbConnection private constructor(
         // 复审修复常数：入站队列 128 包（每包 ≤256KB，上限约 32MB）；
         // 读空闲上限 120s（守护进程命令均为短命令，120s 无数据视为半死连接）；
         // poll 分片 1s 检查关闭标志。soTimeout 与读空闲上限同值。
+        // readAll 累积上限 32MB：短命令输出（dumpsys 级别）远小于此，
+        // 超限视为对端输出失控，抛错不 OOM。
         private const val INCOMING_CAPACITY = 128
         private const val READ_IDLE_TIMEOUT_MS = 120_000L
         private const val READ_POLL_MS = 1_000L
+        private const val READ_ALL_MAX_BYTES = 32 * 1024 * 1024
         private val HOST_BANNER = "host::\u0000".toByteArray(Charsets.US_ASCII)
 
         /**

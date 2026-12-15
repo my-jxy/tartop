@@ -191,6 +191,10 @@ class BootstrapService : Service() {
                 bridgeSend("stop")
                 Thread.sleep(1500)
             } else {
+                // 复审修复（极窄竞态）：worker 卡在 cycle() 里时 onDestroy 可能
+                // 已清 daemonAlive 并发 watchdog-off；写回 true/发 watchdog-on
+                // 前查 stopFlag，已停服就不再写回，避免关→开路径漏武装复活。
+                if (stopFlag.get()) return
                 if (!daemonAlive) {
                     log("daemon alive (bridge ping ok)")
                     // 看门狗重武装（评审修复 Chunk B-3）：关通道时 onDestroy 发过
@@ -242,6 +246,8 @@ class BootstrapService : Service() {
         }
         if (ok) {
             relaunchCount++
+            // 同上竞态守卫：拉起等待期间服务可能已被停，不写回存活标记
+            if (stopFlag.get()) return
             daemonAlive = true
             lastAction = "relaunched"
             // 新拉起的守护进程看门狗默认武装，仍显式发 watchdog-on 与 ping 跃变
