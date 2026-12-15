@@ -11,6 +11,7 @@ import android.graphics.BlurMaskFilter;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PathMeasure;
 import android.graphics.RectF;
 import android.graphics.RuntimeShader;
 import android.graphics.Shader;
@@ -21,6 +22,20 @@ import android.view.View;
 import android.view.WindowInsets;
 
 public class GlowView extends View {
+    // 光圈双样式（阶段五第 2 步，规格 glow-style-spec.md）：
+    // CLASSIC = 现有 EdgeBeam 移植（行为不变）；EDGE = 沿边跑光
+    // （蓝色 #5cc8ff、11 秒/圈、拖尾光晕、暂停停住变灰、30fps 上限）。
+    public static final int STYLE_CLASSIC = 0;
+    public static final int STYLE_EDGE = 1;
+    private static final int EDGE_COLOR = 0xFF5CC8FF;
+    private static final int EDGE_GREY = 0xFF9AA3AD;
+    private static final double EDGE_LAP_S = 11.0;
+    private static final float EDGE_SHARE = 0.13f;   // 光带占周长比例（规格 10%–16%）
+    private static final float EDGE_LINE_DP = 3f;
+    private static final float EDGE_HALO_DP = 10f;
+    private static final int EDGE_SLICES = 28;       // 拖尾分段数（亮头→渐隐尾）
+    private static final long EDGE_FRAME_MS = 33L;   // 30fps 上限
+
     // ---- EdgeBeamSpec ----
     private static final float WIDTH_DP = 14f;
     private static final float LINE_DP = 3f;
@@ -153,11 +168,54 @@ public class GlowView extends View {
     private long lastMs = -1L;
     private double phase = 0.0;
 
+    // 沿边跑光状态
+    private int style = STYLE_CLASSIC;
+    private boolean paused = false;
+    private double edgePhase = 0.0;          // 0..1，一圈进度
+    private final Path edgePath = new Path();
+    private final PathMeasure edgeMeasure = new PathMeasure();
+    private final Path slicePath = new Path();
+    private final Paint edgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint haloPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private float edgeLength = 0f;
+
+    /** 切换光圈样式；切到沿边跑光时从头起跑，切回经典沿用其原有相位。 */
+    public void setStyle(int s) {
+        if (s == style) return;
+        style = s;
+        if (style == STYLE_EDGE) {
+            edgePhase = 0.0;
+            lastMs = -1L;
+            if (getWidth() > 0 && getHeight() > 0 && cornerPx >= 0) buildEdge(getWidth(), getHeight());
+        }
+        invalidate();
+    }
+
+    public int getStyle() { return style; }
+
+    /** 通道暂停语义（规格）：沿边跑光停住变灰，解除恢复跑动与蓝色；
+     *  经典光圈维持现有暂停表现（不改）。 */
+    public void setPaused(boolean p) {
+        if (p == paused) return;
+        paused = p;
+        lastMs = -1L;   // 恢复时不把暂停时长计入相位
+        invalidate();
+    }
+
+    public boolean isPaused() { return paused; }
+
     public GlowView(Context c) {
         super(c);
         density = c.getResources().getDisplayMetrics().density;
         bandPaint.setStyle(Paint.Style.STROKE);
         corePaint.setStyle(Paint.Style.STROKE);
+        edgePaint.setStyle(Paint.Style.STROKE);
+        edgePaint.setStrokeCap(Paint.Cap.ROUND);
+        edgePaint.setStrokeWidth(EDGE_LINE_DP * density);
+        haloPaint.setStyle(Paint.Style.STROKE);
+        haloPaint.setStrokeCap(Paint.Cap.ROUND);
+        haloPaint.setStrokeWidth(EDGE_HALO_DP * density);
+        haloPaint.setMaskFilter(new BlurMaskFilter(EDGE_HALO_DP * density * 0.7f, BlurMaskFilter.Blur.NORMAL));
         try {
             shader = new RuntimeShader(AGSL);
             shaderOk = true;
@@ -186,7 +244,10 @@ public class GlowView extends View {
             }
         } catch (Exception ignored) {}
         if (cornerPx < 0) cornerPx = dp(CORNER_FALLBACK_DP);
-        if (getWidth() > 0) build(getWidth(), getHeight());
+        if (getWidth() > 0) {
+            build(getWidth(), getHeight());
+            buildEdge(getWidth(), getHeight());
+        }
         invalidate();
     }
 
@@ -197,7 +258,73 @@ public class GlowView extends View {
 
     @Override protected void onSizeChanged(int w, int h, int ow, int oh) {
         super.onSizeChanged(w, h, ow, oh);
-        if (w > 0 && h > 0 && cornerPx >= 0) build(w, h);
+        if (w > 0 && h > 0 && cornerPx >= 0) {
+            build(w, h);
+            buildEdge(w, h);
+        }
+    }
+
+    /** 沿边跑光的周长路径：贴屏幕边缘圆角矩形，内收半个线宽使光带不被裁。 */
+    private void buildEdge(int w, int h) {
+        float inset = EDGE_LINE_DP * density / 2f + 1f;
+        float r = Math.max(cornerPx - inset, 0f);
+        edgePath.reset();
+        edgePath.addRoundRect(new RectF(inset, inset, w - inset, h - inset), r, r, Path.Direction.CW);
+        edgeMeasure.setPath(edgePath, false);
+        edgeLength = edgeMeasure.getLength();
+    }
+
+    /** 沿边跑光一帧：亮头在前、拖尾渐隐，外加一层模糊光晕；暂停时停住变灰。 */
+    private void drawEdge(Canvas canvas, float fade) {
+        if (edgeLength <= 0f) return;
+        int color = paused ? EDGE_GREY : EDGE_COLOR;
+        float head = (float) (edgePhase * edgeLength);
+        float segLen = edgeLength * EDGE_SHARE;
+        float slice = segLen / EDGE_SLICES;
+        // 光晕层：整段光带一次画，低透明度
+        slicePath.reset();
+        if (segment(head - segLen, head, slicePath)) {
+            haloPaint.setColor(color);
+            haloPaint.setAlpha(Math.round(fade * 70));
+            canvas.drawPath(slicePath, haloPaint);
+        }
+        // 核心层：逐段渐隐（尾→头 alpha 递增），亮头略提白
+        for (int i = 0; i < EDGE_SLICES; i++) {
+            float end = head - slice * i;
+            float start = end - slice;
+            slicePath.reset();
+            if (!segment(start, end, slicePath)) continue;
+            float t = 1f - (float) i / EDGE_SLICES;          // 头 1 → 尾 ~0
+            float a = t * t;
+            int c = color;
+            if (!paused && i == 0) c = mixWhite(color, 0.45f);
+            edgePaint.setColor(c);
+            edgePaint.setAlpha(Math.round(fade * a * 255));
+            canvas.drawPath(slicePath, edgePaint);
+        }
+    }
+
+    /** 取周长上 [start,end] 段（可跨 0 点环绕）；成功返回 true。 */
+    private boolean segment(float start, float end, Path out) {
+        float len = edgeLength;
+        float s = start % len; if (s < 0) s += len;
+        float e = end % len; if (e < 0) e += len;
+        if (s <= e) {
+            return edgeMeasure.getSegment(s, e, out, true);
+        }
+        boolean ok = edgeMeasure.getSegment(s, len, out, true);
+        Path tail = new Path();
+        ok |= edgeMeasure.getSegment(0f, e, tail, true);
+        out.addPath(tail);
+        return ok;
+    }
+
+    private static int mixWhite(int argb, float f) {
+        int r = (argb >> 16) & 0xFF, g = (argb >> 8) & 0xFF, b = argb & 0xFF;
+        r += Math.round((255 - r) * f);
+        g += Math.round((255 - g) * f);
+        b += Math.round((255 - b) * f);
+        return 0xFF000000 | (r << 16) | (g << 8) | b;
     }
 
     // ---- EdgeRim ----
@@ -384,10 +511,23 @@ public class GlowView extends View {
         int w = getWidth(), h = getHeight();
         if (w == 0 || h == 0) return;
         long now = SystemClock.uptimeMillis();
-        if (lastMs >= 0) phase += Math.min(Math.max(now - lastMs, 0), 100) / 1000.0;
+        double dt = 0.0;
+        if (lastMs >= 0) dt = Math.min(Math.max(now - lastMs, 0), 100) / 1000.0;
         lastMs = now;
+        phase += dt;
         double p = Math.min((now - startMs) / (double) FADE_IN_MS, 1.0);
         float fade = (float) cubicBezierEase(p);
+
+        if (style == STYLE_EDGE) {
+            if (!paused) {
+                edgePhase += dt / EDGE_LAP_S;
+                edgePhase -= Math.floor(edgePhase);
+            }
+            drawEdge(canvas, fade);
+            // 暂停时停住：画完灰帧不再排帧，setPaused(false) 会 invalidate 恢复
+            if (running && !paused) postInvalidateDelayed(EDGE_FRAME_MS);
+            return;
+        }
 
         if (shaderOk) {
             computeLumps(phase, perimeter);

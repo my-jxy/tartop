@@ -19,8 +19,8 @@ android {
         applicationId = "com.an.tartop"
         minSdk = 29
         targetSdk = 35
-        versionCode = 60
-        versionName = "0.1.59"
+        versionCode = 61
+        versionName = "0.1.60"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "GIT_HASH", "\"$gitHash\"")
         // 托管端点构建期注入（2026-12-15 小柠檬拍板：公开代码脱敏、打包内置真实值）。

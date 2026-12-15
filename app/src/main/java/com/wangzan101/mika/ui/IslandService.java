@@ -54,6 +54,11 @@ public class IslandService extends Service {
     // 守护进程自动上岛不带 glow extra → 不改此值,仍按「默认不开光圈」的原规矩
     private static final String PREFS = "island_state";
     private static final String KEY_GLOW = "glow_enabled";
+    // 光圈样式（阶段五第 2 步）：classic=经典光圈（默认，行为不变）/ edge=沿边跑光。
+    // 设置页单选写此偏好；本服务在光圈窗可见期间轮询（与暂停状态同轮询），
+    // 变更即时生效，不新增导出动作面。
+    private static final String KEY_GLOW_STYLE = "glow_style";
+    private static final String STYLE_EDGE = "edge";
     // 操作会话状态落盘（2026-12-15 岛消失修复）：服务被更新/系统重启后，
     // 岛本体（通知+超级岛芯片）须按上次会话自动恢复，不等下一次 SHOW。
     // 光圈窗仍守会话制（重启不自动亮窗），只恢复岛本体。
@@ -133,6 +138,30 @@ public class IslandService extends Service {
     private WindowManager wm;
     private GlowView glow;
     private TextView capsule;
+
+    // 光圈窗可见期间的状态轮询：样式偏好 + 通道暂停（auth.json 现读，
+    // ChannelAuth.isPaused 与 Go 侧同一文件，远程暂停同样能感知）。
+    // 500ms 一轮，只在光圈窗存在时跑，摘窗即停。
+    private final Runnable glowStatePoll = new Runnable() {
+        @Override public void run() {
+            if (glow == null) return;
+            applyGlowStyleAndPause();
+            mainHandler.postDelayed(this, 500L);
+        }
+    };
+
+    private void applyGlowStyleAndPause() {
+        if (glow == null) return;
+        String st = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_GLOW_STYLE, "classic");
+        glow.setStyle(STYLE_EDGE.equals(st) ? GlowView.STYLE_EDGE : GlowView.STYLE_CLASSIC);
+        boolean paused;
+        try {
+            paused = com.wangzan101.mika.channel.ChannelAuth.INSTANCE.isPaused(this);
+        } catch (Exception e) {
+            paused = false;
+        }
+        glow.setPaused(paused);
+    }
 
     @Override public IBinder onBind(Intent intent) { return null; }
 
@@ -327,6 +356,7 @@ public class IslandService extends Service {
 
     /** 只摘流光 overlay(通知不动)。 */
     private void removeGlow() {
+        mainHandler.removeCallbacks(glowStatePoll);
         try { if (glow != null) wm.removeView(glow); } catch (Exception ignored) {}
         glow = null;
     }
@@ -353,6 +383,9 @@ public class IslandService extends Service {
                 gp.layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
                 wm.addView(glow, gp);
+                applyGlowStyleAndPause();
+                mainHandler.removeCallbacks(glowStatePoll);
+                mainHandler.postDelayed(glowStatePoll, 500L);
             }
             // v3: the system island (Live Updates) carries the text now;
             // the self-drawn capsule is retired, only the edge glow remains.
@@ -362,6 +395,7 @@ public class IslandService extends Service {
     }
 
     private void hideOverlays() {
+        mainHandler.removeCallbacks(glowStatePoll);
         try { if (glow != null) wm.removeView(glow); } catch (Exception ignored) {}
         try { if (capsule != null) wm.removeView(capsule); } catch (Exception ignored) {}
         glow = null;

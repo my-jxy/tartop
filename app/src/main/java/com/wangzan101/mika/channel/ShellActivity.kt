@@ -108,6 +108,8 @@ class ShellActivity : ComponentActivity() {
     private var page by mutableStateOf(0)
     private var snap by mutableStateOf<ChannelStatus.Snapshot?>(null)
     private var darkModeIndex by mutableStateOf(0)
+    // 光圈样式单选：0 经典光圈 1 沿边跑光（偏好在 island_state，与 IslandService 共读）
+    private var glowStyleIndex by mutableStateOf(0)
 
     // 配对页状态
     private var pairScopeIndex by mutableStateOf(0) // 0 操控 1 只读
@@ -135,6 +137,8 @@ class ShellActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         darkModeIndex = getSharedPreferences(UI_PREFS, MODE_PRIVATE).getInt(KEY_DARK_MODE, 0)
+        glowStyleIndex =
+            if (getSharedPreferences("island_state", MODE_PRIVATE).getString("glow_style", "classic") == "edge") 1 else 0
         customUrl = ChannelConfig.controlUrl(this)
         customHost = ChannelConfig.hostname(this)
         page = when (intent?.getStringExtra("shell_page")) {
@@ -1242,6 +1246,23 @@ class ShellActivity : ComponentActivity() {
                         onCheckedChange = { toggleGlowFromShell() },
                         title = "操作光圈",
                         summary = "操作时在屏幕边缘显示光圈，岛上也能开关",
+                    )
+                    // 光圈样式单选（阶段五第 2 步）：写 island_state/glow_style，
+                    // IslandService 轮询即时生效；通道暂停时沿边跑光停住变灰。
+                    OverlayDropdownPreference(
+                        items = listOf("经典光圈", "沿边跑光"),
+                        selectedIndex = glowStyleIndex,
+                        title = "光圈样式",
+                        summary = if (glowStyleIndex == 1) {
+                            "蓝色光带沿屏幕边缘跑圈，通道暂停时停住变灰"
+                        } else {
+                            "整圈流光，操控时常亮"
+                        },
+                        onSelectedIndexChange = { idx ->
+                            glowStyleIndex = idx
+                            getSharedPreferences("island_state", MODE_PRIVATE)
+                                .edit().putString("glow_style", if (idx == 1) "edge" else "classic").apply()
+                        },
                     )
                 }
             }
