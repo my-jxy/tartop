@@ -16,13 +16,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const mcpServerName = "tartop"
-const mcpServerVersion = "0.1.58"
+
+// mcpServerVersion 与 app/build.gradle.kts 的 versionName 同步，
+// 发版时两处一并改（versionCode 同步递增）。
+const mcpServerVersion = "0.1.59"
 
 var mcpSupportedVersions = map[string]bool{
 	"2025-06-18": true,
@@ -30,7 +35,8 @@ var mcpSupportedVersions = map[string]bool{
 	"2024-11-05": true,
 }
 
-const mcpLatestVersion = "2025-03-26"
+// structuredContent 是 2025-06-18 的字段，latest 跟它走。
+const mcpLatestVersion = "2025-06-18"
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -117,7 +123,19 @@ type mcpTool struct {
 	// build 把工具参数翻成通道 argv；返回 error 时按 -32602 报参数错误。
 	build func(args map[string]any) ([]string, error)
 	// after 在命令成功后追加内容（如 tree 文本、截图图片）；可空。
-	after func(tok *authToken, args map[string]any, argv []string, body []byte) []map[string]any
+	// 第二个返回值 true 表示附件取不到（回读被禁区删文件/归属不符等），
+	// 此时结果必须置 isError=true，不许拿 unavailable 文本冒充成功。
+	after func(tok *authToken, args map[string]any, argv []string, body []byte) ([]map[string]any, bool)
+}
+
+// mcpAttachLocks 按 displayId 串行化「命令执行 + 附件回读」：
+// tree/shot 产物是固定文件名（tree-<id>.json / shot-<id>.jpg），
+// 并发同屏调用不加锁会读到对方的树/图，或被对方的归属登记顶掉。
+var mcpAttachLocks sync.Map // string -> *sync.Mutex
+
+func mcpDisplayLock(disp string) *sync.Mutex {
+	mu, _ := mcpAttachLocks.LoadOrStore(disp, &sync.Mutex{})
+	return mu.(*sync.Mutex)
 }
 
 func objSchema(props map[string]any, required ...string) map[string]any {
@@ -156,7 +174,23 @@ func argInt(args map[string]any, key string, required bool) (int, bool, error) {
 	if !ok {
 		return 0, false, fmt.Errorf("parameter %s must be an integer", key)
 	}
+	if f != math.Trunc(f) || f < -1e9 || f > 1e9 {
+		return 0, false, fmt.Errorf("parameter %s must be an integer", key)
+	}
 	return int(f), true, nil
+}
+
+// argIntRange 在 argInt 之上加范围校验：越界直接报参数错误，
+// 不让管线钳制把调用方的笔误静默改成另一个值。
+func argIntRange(args map[string]any, key string, required bool, lo, hi int) (int, bool, error) {
+	v, has, err := argInt(args, key, required)
+	if err != nil || !has {
+		return v, has, err
+	}
+	if v < lo || v > hi {
+		return 0, false, fmt.Errorf("parameter %s must be between %d and %d", key, lo, hi)
+	}
+	return v, true, nil
 }
 
 func argStr(args map[string]any, key string, required bool) (string, bool, error) {
@@ -212,19 +246,30 @@ func init() {
 		},
 		{
 			Name:        "tartop_open_display",
-			Description: "开一块虚拟屏（默认与主屏同分辨率）。返回 displayId。只读令牌也可开（每令牌至多 4 块）。",
+			Description: "开一块虚拟屏（默认与主屏同分辨率）。width/height/dpi 各自可选、互不依赖，缺省项用主屏同尺寸。返回 displayId。只读令牌也可开（每令牌至多 4 块）。",
 			Schema: objSchema(map[string]any{
-				"width": intProp("宽（像素），可选"), "height": intProp("高（像素），可选"), "dpi": intProp("dpi，可选"),
+				"width": intProp("宽（像素，240–4096），可选"), "height": intProp("高（像素，240–4096），可选"), "dpi": intProp("dpi（120–640），可选"),
 			}),
 			build: func(args map[string]any) ([]string, error) {
-				argv := []string{"open"}
+				// 通道 open 是位置参数 [宽 高 dpi]：只给后面的项时，
+				// 前面的缺省项填占位 "-"（守护进程非数字回退主屏同尺寸），
+				// 不许把 dpi 的值错位当 width。
+				vals := map[string]int{}
+				has := map[string]bool{}
+				ranges := map[string][2]int{"width": {240, 4096}, "height": {240, 4096}, "dpi": {120, 640}}
 				for _, k := range []string{"width", "height", "dpi"} {
-					v, has, err := argInt(args, k, false)
+					v, h, err := argIntRange(args, k, false, ranges[k][0], ranges[k][1])
 					if err != nil {
 						return nil, err
 					}
-					if has {
-						argv = append(argv, strconv.Itoa(v))
+					vals[k], has[k] = v, h
+				}
+				argv := []string{"open"}
+				for _, k := range []string{"width", "height", "dpi"} {
+					if has[k] {
+						argv = append(argv, strconv.Itoa(vals[k]))
+					} else if k == "width" && (has["height"] || has["dpi"]) || k == "height" && has["dpi"] {
+						argv = append(argv, "-")
 					}
 				}
 				return argv, nil
@@ -273,8 +318,19 @@ func init() {
 				"display_id": dispProp(),
 				"format":     map[string]any{"type": "string", "enum": []string{"compact", "text", "json"}, "description": "输出格式，默认 compact"},
 			}, "display_id"),
-			build: func(args map[string]any) ([]string, error) { return dispArgv("tree", args) },
-			after: func(tok *authToken, args map[string]any, argv []string, body []byte) []map[string]any {
+			build: func(args map[string]any) ([]string, error) {
+				format, _, err := argStr(args, "format", false)
+				if err != nil {
+					return nil, err
+				}
+				switch format {
+				case "", "compact", "text", "json":
+				default:
+					return nil, fmt.Errorf("parameter format must be one of compact/text/json")
+				}
+				return dispArgv("tree", args)
+			},
+			after: func(tok *authToken, args map[string]any, argv []string, body []byte) ([]map[string]any, bool) {
 				disp := argv[1]
 				format, _, _ := argStr(args, "format", false)
 				if format == "" {
@@ -286,12 +342,16 @@ func init() {
 				}
 				data, _, status, errB := readChannelFile(tok, name)
 				if status != http.StatusOK {
-					return []map[string]any{{"type": "text", "text": "tree file unavailable: " + string(errB)}}
+					return []map[string]any{{"type": "text", "text": "tree file unavailable: " + string(errB)}}, true
 				}
 				if format == "compact" {
-					return []map[string]any{{"type": "text", "text": compactTree(data)}}
+					text := compactTree(data)
+					if strings.HasPrefix(text, "compact tree failed:") {
+						return []map[string]any{{"type": "text", "text": text}}, true
+					}
+					return []map[string]any{{"type": "text", "text": text}}, false
 				}
-				return []map[string]any{{"type": "text", "text": string(data)}}
+				return []map[string]any{{"type": "text", "text": string(data)}}, false
 			},
 		},
 		{
@@ -299,9 +359,9 @@ func init() {
 			Description: "截虚拟屏画面，返回图片。默认瘦身 JPG（宽 720）；full=true 给全图 PNG（只许取证）。返回的 width/height 是小图尺寸，点按坐标须按 origWidth/width 换算。只读。",
 			Schema: objSchema(map[string]any{
 				"display_id": dispProp(),
-				"full":       boolProp("true=全图 PNG；默认瘦身 JPG"),
-				"max_width":  intProp("瘦身图最大宽度，默认 720"),
-				"quality":    intProp("JPEG 质量，默认 60"),
+				"full":       boolProp("true=全图 PNG（此时 max_width/quality 不可用，给了报错）；默认瘦身 JPG"),
+				"max_width":  intProp("瘦身图最大宽度（100–4000），默认 720"),
+				"quality":    intProp("JPEG 质量（10–95），默认 60；可单独给，不给 max_width 时按 720"),
 			}, "display_id"),
 			build: func(args map[string]any) ([]string, error) {
 				full, _, err := argBool(args, "full")
@@ -316,21 +376,34 @@ func init() {
 				if err != nil {
 					return nil, err
 				}
-				if !full {
-					if v, has, err := argInt(args, "max_width", false); err != nil {
-						return nil, err
-					} else if has {
-						argv = append(argv, strconv.Itoa(v))
-						if q, hasQ, err := argInt(args, "quality", false); err != nil {
-							return nil, err
-						} else if hasQ {
-							argv = append(argv, strconv.Itoa(q))
-						}
+				mw, hasMW, err := argIntRange(args, "max_width", false, 100, 4000)
+				if err != nil {
+					return nil, err
+				}
+				q, hasQ, err := argIntRange(args, "quality", false, 10, 95)
+				if err != nil {
+					return nil, err
+				}
+				if full {
+					if hasMW || hasQ {
+						return nil, fmt.Errorf("max_width/quality cannot be used with full=true")
+					}
+					return argv, nil
+				}
+				// 通道 shot 是位置参数 [maxWidth quality]：只给 quality 时
+				// 填默认 max_width 720，不许静默丢弃 quality。
+				if hasMW || hasQ {
+					if !hasMW {
+						mw = 720
+					}
+					argv = append(argv, strconv.Itoa(mw))
+					if hasQ {
+						argv = append(argv, strconv.Itoa(q))
 					}
 				}
 				return argv, nil
 			},
-			after: func(tok *authToken, args map[string]any, argv []string, body []byte) []map[string]any {
+			after: func(tok *authToken, args map[string]any, argv []string, body []byte) ([]map[string]any, bool) {
 				full, _, _ := argBool(args, "full")
 				ext, mime := ".jpg", "image/jpeg"
 				if full {
@@ -338,11 +411,11 @@ func init() {
 				}
 				data, _, status, errB := readChannelFile(tok, "shot-"+argv[1]+ext)
 				if status != http.StatusOK {
-					return []map[string]any{{"type": "text", "text": "screenshot file unavailable: " + string(errB)}}
+					return []map[string]any{{"type": "text", "text": "screenshot file unavailable: " + string(errB)}}, true
 				}
 				return []map[string]any{{
 					"type": "image", "data": base64.StdEncoding.EncodeToString(data), "mimeType": mime,
-				}}
+				}}, false
 			},
 		},
 		{
@@ -357,7 +430,7 @@ func init() {
 					return nil, err
 				}
 				for _, k := range []string{"x", "y"} {
-					v, _, err := argInt(args, k, true)
+					v, _, err := argIntRange(args, k, true, 0, 100000)
 					if err != nil {
 						return nil, err
 					}
@@ -373,7 +446,7 @@ func init() {
 				"display_id": dispProp(),
 				"x1":         intProp("起点横坐标"), "y1": intProp("起点纵坐标"),
 				"x2": intProp("终点横坐标"), "y2": intProp("终点纵坐标"),
-				"duration_ms": intProp("时长毫秒，默认 300"),
+				"duration_ms": intProp("时长毫秒（0–10000），默认 300"),
 			}, "display_id", "x1", "y1", "x2", "y2"),
 			build: func(args map[string]any) ([]string, error) {
 				argv, err := dispArgv("swipe", args)
@@ -381,13 +454,13 @@ func init() {
 					return nil, err
 				}
 				for _, k := range []string{"x1", "y1", "x2", "y2"} {
-					v, _, err := argInt(args, k, true)
+					v, _, err := argIntRange(args, k, true, 0, 100000)
 					if err != nil {
 						return nil, err
 					}
 					argv = append(argv, strconv.Itoa(v))
 				}
-				if v, has, err := argInt(args, "duration_ms", false); err != nil {
+				if v, has, err := argIntRange(args, "duration_ms", false, 0, 10000); err != nil {
 					return nil, err
 				} else if has {
 					argv = append(argv, strconv.Itoa(v))
@@ -397,9 +470,9 @@ func init() {
 		},
 		{
 			Name:        "tartop_type",
-			Description: "向虚拟屏当前焦点输入框输入文字（中文走剪贴板粘贴并自动还原原剪贴板）。无焦点时守护进程会先给可编辑节点上焦点。操控级。",
+			Description: "向虚拟屏当前焦点输入框输入单行文字（中文走剪贴板粘贴并自动还原原剪贴板）。多行文字请分多次调用、行间用 tartop_key enter。无焦点时守护进程会先给可编辑节点上焦点。操控级。",
 			Schema: objSchema(map[string]any{
-				"display_id": dispProp(), "text": strProp("要输入的文字（原文，不要自己做 Base64）"),
+				"display_id": dispProp(), "text": strProp("要输入的单行文字（不含换行；原文直传，不要自己做 Base64，以 b64: 开头的文字也按字面输入）"),
 			}, "display_id", "text"),
 			build: func(args map[string]any) ([]string, error) {
 				argv, err := dispArgv("type", args)
@@ -409,6 +482,15 @@ func init() {
 				text, _, err := argStr(args, "text", true)
 				if err != nil {
 					return nil, err
+				}
+				if strings.ContainsAny(text, "\n\r") {
+					return nil, fmt.Errorf("parameter text must be single-line (no newline); split into multiple tartop_type calls with tartop_key enter between lines")
+				}
+				// 管线把 "b64:" 前缀当已编码直通（F3 兼容旧客户端）：
+				// 字面以 b64: 开头的文字在这里转义成 b64:<base64(原文)>，
+				// 守护进程解码后正好是原文，不会被误当编码吞掉前缀。
+				if strings.HasPrefix(text, "b64:") {
+					text = "b64:" + base64.StdEncoding.EncodeToString([]byte(text))
 				}
 				return append(argv, text), nil
 			},
@@ -437,7 +519,7 @@ func init() {
 			Schema: objSchema(map[string]any{
 				"display_id": dispProp(),
 				"targets":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "目标文字数组，任一命中即返回"},
-				"timeout_ms": intProp("超时毫秒，默认 15000，上限 300000"),
+				"timeout_ms": intProp("超时毫秒，默认 15000，超过 300000 按 300000 钳制"),
 			}, "display_id", "targets"),
 			build: func(args map[string]any) ([]string, error) {
 				argv, err := dispArgv("waitfor", args)
@@ -462,7 +544,13 @@ func init() {
 				if v, has, err := argInt(args, "timeout_ms", false); err != nil {
 					return nil, err
 				} else if has {
+					if v < 0 {
+						return nil, fmt.Errorf("parameter timeout_ms must be >= 0")
+					}
 					timeout = v
+					if timeout > 300000 {
+						timeout = 300000
+					}
 				}
 				return append(argv, strconv.Itoa(timeout)), nil
 			},
@@ -547,8 +635,8 @@ func init() {
 			Description: "把手机上已有图片文件瘦身为 JPG（输出同名 .jpg）。操控级（写文件）。",
 			Schema: objSchema(map[string]any{
 				"path":      strProp("手机上的图片路径"),
-				"max_width": intProp("最大宽度，默认 720"),
-				"quality":   intProp("JPEG 质量，默认 60"),
+				"max_width": intProp("最大宽度（100–4000），默认 720"),
+				"quality":   intProp("JPEG 质量（10–95），默认 60；可单独给，不给 max_width 时按 720"),
 			}, "path"),
 			build: func(args map[string]any) ([]string, error) {
 				p, _, err := argStr(args, "path", true)
@@ -556,13 +644,21 @@ func init() {
 					return nil, err
 				}
 				argv := []string{"shrink", p}
-				if v, has, err := argInt(args, "max_width", false); err != nil {
+				mw, hasMW, err := argIntRange(args, "max_width", false, 100, 4000)
+				if err != nil {
 					return nil, err
-				} else if has {
-					argv = append(argv, strconv.Itoa(v))
-					if q, hasQ, err := argInt(args, "quality", false); err != nil {
-						return nil, err
-					} else if hasQ {
+				}
+				q, hasQ, err := argIntRange(args, "quality", false, 10, 95)
+				if err != nil {
+					return nil, err
+				}
+				// 同 screenshot：只给 quality 时填默认 max_width，不静默丢弃。
+				if hasMW || hasQ {
+					if !hasMW {
+						mw = 720
+					}
+					argv = append(argv, strconv.Itoa(mw))
+					if hasQ {
 						argv = append(argv, strconv.Itoa(q))
 					}
 				}
@@ -609,33 +705,67 @@ func mcpToolsCall(w http.ResponseWriter, tok *authToken, req rpcRequest) {
 	if args == nil {
 		args = map[string]any{}
 	}
+	// 未知参数直接报错：拼错的参数名被静默忽略等于静默丢弃调用方意图。
+	if props, ok := tool.Schema["properties"].(map[string]any); ok {
+		for k := range args {
+			if _, known := props[k]; !known {
+				rpcErr(w, http.StatusOK, req.ID, -32602, "invalid params: unknown parameter: "+k, nil)
+				return
+			}
+		}
+	}
 	argv, err := tool.build(args)
 	if err != nil {
 		rpcErr(w, http.StatusOK, req.ID, -32602, "invalid params: "+err.Error(), nil)
 		return
 	}
+	// 管线对 argv 换行一律 400；MCP 侧先按参数错误报，错误归属更准
+	// （base64 编码过的参数不含换行，不受影响）。
+	for _, a := range argv {
+		if strings.ContainsAny(a, "\n\r") {
+			rpcErr(w, http.StatusOK, req.ID, -32602, "invalid params: parameter contains newline", nil)
+			return
+		}
+	}
+	// 带附件的工具（tree/screenshot）：命令执行与附件回读必须在同一把
+	// per-display 锁内完成，否则并发同屏会读到对方的产物。
+	if tool.after != nil && len(argv) >= 2 {
+		mu := mcpDisplayLock(argv[1])
+		mu.Lock()
+		defer mu.Unlock()
+	}
 	body, status := runCmd(tok, argv)
+	var extra []map[string]any
+	attachFailed := false
 	var parsed any
 	_ = json.Unmarshal(body, &parsed)
 	ok := false
 	if m, isMap := parsed.(map[string]any); isMap {
 		ok, _ = m["ok"].(bool)
 	}
+	if status == http.StatusOK && ok && tool.after != nil {
+		extra, attachFailed = tool.after(tok, args, argv, body)
+	}
+	rpcResult(w, req.ID, mcpCallResult(body, status, parsed, extra, attachFailed))
+}
+
+// mcpCallResult 组装 tools/call 结果：命令被拒、回执 ok=false、
+// 或附件回读失败，一律 isError=true。
+func mcpCallResult(body []byte, status int, parsed any, extra []map[string]any, attachFailed bool) map[string]any {
+	ok := false
+	if m, isMap := parsed.(map[string]any); isMap {
+		ok, _ = m["ok"].(bool)
+	}
 	content := []map[string]any{{"type": "text", "text": strings.TrimSpace(string(body))}}
+	content = append(content, extra...)
 	result := map[string]any{"content": content}
 	if parsed != nil {
 		result["structuredContent"] = parsed
 	}
-	if status != http.StatusOK || !ok {
+	if status != http.StatusOK || !ok || attachFailed {
 		result["isError"] = true
-		rpcResult(w, req.ID, result)
-		return
 	}
-	if tool.after != nil {
-		content = append(content, tool.after(tok, args, argv, body)...)
-		result["content"] = content
-	}
-	rpcResult(w, req.ID, result)
+	return result
 }
 
 // compactTree 与 tools/tree-compact.py 同口径：只留有文字/描述或

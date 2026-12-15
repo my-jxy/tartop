@@ -204,9 +204,30 @@ MCP（Model Context Protocol）Streamable HTTP 端点，JSON-RPC 2.0，
 结构化）；`tartop_screenshot` 另附图片内容（base64）。
 命令被拒（分级/禁区/守护进程报错）时 `isError=true`，错误码与
 `/cmd` 一致（`scope_denied` / `sensitive_app` /
-`not_display_owner` / `main_display_denied` 等）；参数错误与
-未知工具走 JSON-RPC 错误 `-32602`。只读令牌调操控工具被拒，
+`not_display_owner` / `main_display_denied` 等）；附件回读失败
+（如回读时前台已切敏感应用、产物被删）同样 `isError=true`，
+不会拿 unavailable 文本冒充成功。参数错误与未知工具走
+JSON-RPC 错误 `-32602`。只读令牌调操控工具被拒，
 敏感名单命中（前台应用或 launch 目标）被拒，与 `/cmd` 同路。
+
+参数语义（与 `tools/list` 的 schema 一致，schema 是准绳）：
+
+- 未知参数、非整数数值、越界数值一律 `-32602` 报错，
+  不静默忽略、不静默钳制成另一个值。
+- `tartop_open_display` 的 `width`/`height`/`dpi` 各自可选、
+  互不依赖（只给 `dpi` 也成立），缺省项用主屏同尺寸；
+  范围 width/height 240–4096、dpi 120–640。
+- `tartop_screenshot`/`tartop_shrink` 的 `quality` 可单独给
+  （不给 `max_width` 时按默认 720）；范围 max_width 100–4000、
+  quality 10–95；`full=true` 时给 `max_width`/`quality` 报错。
+- `tartop_type` 只收单行文字：含换行直接 `-32602`，
+  多行请分多次调用、行间 `tartop_key enter`；文字原文直传，
+  不要自己做 Base64，以 `b64:` 开头的文字也按字面输入。
+- `tartop_waitfor` 的 `targets` 是字符串数组（任一子串命中即
+  返回）；`timeout_ms` 默认 15000，超过 300000 按 300000 钳制。
+- `tartop_tree` 的 `format` 只认 `compact`/`text`/`json`。
+- 同一虚拟屏的 tree/screenshot 调用在通道内串行执行，
+  并发调用不会读到对方的树/图。
 
 ## 配方
 
