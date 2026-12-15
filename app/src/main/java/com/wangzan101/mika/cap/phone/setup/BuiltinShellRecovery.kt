@@ -101,6 +101,8 @@ class BuiltinShellRecovery(
                     delay(gapMs)
                     // 去掉之后、加回之前用户暂停了 Mika:不加回,暂停本来就要无障碍关着
                     if (MikaPause.get(app).paused()) return@withContext
+                    // 这期间用户在设置里关掉了「替我打开无障碍」:同样不加回
+                    if (!settings.consent.value.wants(RecoveryCapability.Accessibility)) return@withContext
                     // 加回失败时把原来的列表(连同总开关)写回,不让 Mika 从列表里消失;这次仍按加回失败报
                     try {
                         write(AccessibilityList.with(read(), me))
@@ -111,6 +113,9 @@ class BuiltinShellRecovery(
                 }
             } else {
                 if (MikaPause.get(app).paused()) return@withContext PermissionResult.Failed("paused")
+                if (!settings.consent.value.wants(RecoveryCapability.Accessibility)) {
+                    return@withContext PermissionResult.Failed("declined")
+                }
                 write(AccessibilityList.with(current, me))
             }
             if (MikaPause.get(app).paused()) PermissionResult.Failed("paused") else PermissionResult.Done

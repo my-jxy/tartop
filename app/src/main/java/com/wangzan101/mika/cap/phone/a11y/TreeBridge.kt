@@ -143,6 +143,20 @@ object TreeBridge {
         }
         // 先删请求文件再走查:走查期间到的新请求不会被本次清理误删(守护进程串行发请求,不会并发)
         deleteRequest(reqFile)
+        // 输入动作请求(中文输入修复):守护进程的 Ctrl+V 粘贴在部分 Compose
+        // 搜索框落不进去,改走无障碍的 ACTION_PASTE / ACTION_SET_TEXT,
+        // 直接对焦点输入节点动手,不依赖键盘焦点与按键处理。
+        val action = req.optString("action", "tree")
+        if (action != "tree") {
+            val result = try {
+                handleInputAction(svc, displayId, requestId, action, req.optString("text", ""), req.optBoolean("replace", false))
+            } catch (t: Throwable) {
+                Log.e(TAG, "input action failed: action=$action displayId=$displayId", t)
+                inputResult(displayId, requestId, action, ok = false, code = "action_failed", textAfter = null, isPassword = false)
+            }
+            writeResult(dir, displayId, result)
+            return
+        }
         val result = try {
             val windows = svc.windowsOn(displayId)
             val capture = ScreenInspect.captureForDisplay(displayId, windows)
@@ -164,6 +178,155 @@ object TreeBridge {
         }
         writeResult(dir, displayId, result)
     }
+
+    /** 在指定屏上找焦点输入节点:先 findFocus,找不到再走查 isFocused&&isEditable。 */
+    private fun findFocusedInput(svc: ScreenAccessibility, displayId: Int): android.view.accessibility.AccessibilityNodeInfo? {
+        for (w in svc.windowsOn(displayId)) {
+            val root = w.root ?: continue
+            val focused = root.findFocus(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT)
+            if (focused != null) return focused
+            val found = findFocusedEditable(root)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun findFocusedEditable(node: android.view.accessibility.AccessibilityNodeInfo): android.view.accessibility.AccessibilityNodeInfo? {
+        if (node.isFocused && node.isEditable) return node
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val found = findFocusedEditable(child)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    /** 找屏上第一个可编辑节点(焦点获取用):优先带搜索提示的,其次任意 editable。 */
+    private fun findEditable(svc: ScreenAccessibility, displayId: Int): android.view.accessibility.AccessibilityNodeInfo? {
+        var first: android.view.accessibility.AccessibilityNodeInfo? = null
+        fun walk(node: android.view.accessibility.AccessibilityNodeInfo): android.view.accessibility.AccessibilityNodeInfo? {
+            if (node.isEditable && node.isVisibleToUser) {
+                val hint = (node.hintText?.toString() ?: "") + (node.text?.toString() ?: "")
+                if (hint.contains("搜索") || hint.contains("Search", ignoreCase = true)) return node
+                if (first == null) first = node
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                walk(child)?.let { return it }
+            }
+            return null
+        }
+        for (w in svc.windowsOn(displayId)) {
+            val root = w.root ?: continue
+            walk(root)?.let { return it }
+        }
+        return first
+    }
+
+    private fun handleInputAction(
+        svc: ScreenAccessibility,
+        displayId: Int,
+        requestId: String,
+        action: String,
+        text: String,
+        replaceAll: Boolean = false,
+    ): JsonObject {
+        if (action == "focusEditable") {
+            val target = findEditable(svc, displayId)
+                ?: return inputResult(displayId, requestId, action, ok = false, code = "no_editable", textAfter = null, isPassword = false)
+            val focused = target.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_FOCUS)
+            val clicked = target.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
+            // 焦点注册到无障碍树有延迟(SearchView 实测 >120ms),轮询等它落地
+            var after: android.view.accessibility.AccessibilityNodeInfo? = null
+            for (i in 0 until 6) {
+                Thread.sleep(150)
+                after = findFocusedInput(svc, displayId)
+                if (after != null) break
+            }
+            Log.i(TAG, "focusEditable: focus=$focused click=$clicked focusedNow=${after != null}")
+            val rect = android.graphics.Rect()
+            target.getBoundsInScreen(rect)
+            return inputResult(
+                displayId, requestId, action,
+                ok = after != null, code = if (after != null) "ok" else "focus_failed",
+                textAfter = after?.text?.toString(), isPassword = after?.isPassword ?: false,
+                bounds = listOf(rect.left, rect.top, rect.right, rect.bottom),
+            )
+        }
+        var node = findFocusedInput(svc, displayId)
+        if (node == null) {
+            // 焦点刚切换时树里可能还没注册,短暂轮询再判无焦点
+            for (i in 0 until 3) {
+                Thread.sleep(150)
+                node = findFocusedInput(svc, displayId)
+                if (node != null) break
+            }
+        }
+        if (node == null && action == "setTextFocused") {
+            // 设文本不要求焦点:焦点注册慢时(SearchView 实测)直接对
+            // 可编辑节点 ACTION_SET_TEXT,免得中文输入卡在等焦点
+            node = findEditable(svc, displayId)
+        }
+        node ?: return inputResult(displayId, requestId, action, ok = false, code = "no_focused_input", textAfter = null, isPassword = false)
+        val isPassword = node.isPassword
+        val ok = when (action) {
+            "pasteFocused" -> node.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_PASTE)
+            "setTextFocused" -> {
+                val current = node.text?.toString() ?: ""
+                val selStart = node.textSelectionStart
+                val selEnd = node.textSelectionEnd
+                // replace=true:整段替换(ASCII 直输丢字后框里是残字,追加会叠错)
+                val newText = if (replaceAll) {
+                    text
+                } else if (selStart in 0..current.length && selEnd in selStart..current.length) {
+                    current.substring(0, selStart) + text + current.substring(selEnd)
+                } else {
+                    current + text
+                }
+                val args = android.os.Bundle().apply {
+                    putCharSequence(
+                        android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                        newText,
+                    )
+                }
+                node.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            }
+            "focusedText" -> true
+            else -> return inputResult(displayId, requestId, action, ok = false, code = "unknown_action", textAfter = null, isPassword = isPassword)
+        }
+        // 动作后重找节点读回文本作落地证据(原节点可能已失效);
+        // 对未聚焦可编辑节点设文本时焦点节点仍为空,回退读可编辑节点
+        Thread.sleep(120)
+        val after = findFocusedInput(svc, displayId) ?: findEditable(svc, displayId)
+        val textAfter = after?.text?.toString()
+        Log.i(TAG, "input action done: action=$action ok=$ok textAfterLen=${textAfter?.length}")
+        return inputResult(displayId, requestId, action, ok = ok, code = if (ok) "ok" else "perform_failed", textAfter = textAfter, isPassword = isPassword)
+    }
+
+    private fun inputResult(
+        displayId: Int,
+        requestId: String,
+        action: String,
+        ok: Boolean,
+        code: String,
+        textAfter: String?,
+        isPassword: Boolean,
+        bounds: List<Int>? = null,
+    ): JsonObject = JsonObject(
+        buildMap {
+            put("status", JsonPrimitive("ok"))
+            put("code", JsonPrimitive(code))
+            put("display_id", JsonPrimitive(displayId))
+            put("request_id", JsonPrimitive(requestId))
+            put("captured_at_ms", JsonPrimitive(System.currentTimeMillis()))
+            put("action", JsonPrimitive(action))
+            put("ok", JsonPrimitive(ok))
+            put("is_password", JsonPrimitive(isPassword))
+            if (textAfter != null) put("text_after", JsonPrimitive(textAfter))
+            if (bounds != null) put("bounds", JsonArray(bounds.map { JsonPrimitive(it) }))
+            put("windows", JsonArray(emptyList()))
+        },
+    )
 
     private fun errorResult(displayId: Int, requestId: String, code: String): JsonObject =
         JsonObject(

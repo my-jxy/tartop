@@ -24,7 +24,12 @@ object HostedProvision {
 
     /** 同步调用（须在后台线程跑）；成功返回 true。 */
     fun provisionPhone(ctx: Context, pairCode: String): Boolean {
-        android.util.Log.i("MikaChannel", "hosted provision start device=${ChannelConfig.deviceId(ctx)}")
+        // device_id 不进 logcat（评审修复 Chunk B-9）：只记长度与哈希前几位。
+        val devId = ChannelConfig.deviceId(ctx)
+        android.util.Log.i(
+            "MikaChannel",
+            "hosted provision start device_len=${devId.length} device_h=${sha256hex(devId).take(8)}"
+        )
         if (provisionViaGo(ctx, pairCode)) return true
         android.util.Log.w("MikaChannel", "hosted provision via Go failed ($lastResult), fallback to direct")
         return provisionDirect(ctx, pairCode)
@@ -83,9 +88,9 @@ object HostedProvision {
                 android.util.Log.w("MikaChannel", "hosted $lastResult")
                 return false
             }
-            applyProvisionResult(ctx, res)
+            val applied = applyProvisionResult(ctx, res)
             android.util.Log.i("MikaChannel", "hosted provision $lastResult")
-            true
+            applied
         } catch (e: Exception) {
             lastResult = "go provision error: ${e.message}"
             android.util.Log.e("MikaChannel", "hosted provision via Go error", e)
@@ -116,9 +121,9 @@ object HostedProvision {
                 android.util.Log.w("MikaChannel", "hosted provision failed: $lastResult")
                 return false
             }
-            applyProvisionResult(ctx, JSONObject(text))
+            val applied = applyProvisionResult(ctx, JSONObject(text))
             android.util.Log.i("MikaChannel", "hosted provision $lastResult")
-            true
+            applied
         } catch (e: Exception) {
             lastResult = "error: ${e.message}"
             android.util.Log.e("MikaChannel", "hosted provision error", e)
@@ -126,15 +131,71 @@ object HostedProvision {
         }
     }
 
-    private fun applyProvisionResult(ctx: Context, res: JSONObject) {
-        ChannelConfig.save(
-            ctx,
-            res.optString("control_url", ChannelConfig.HOSTED_CONTROL_URL),
-            res.optString("auth_key"),
-            null,
-        )
+    /**
+     * 落盘前客户端校验（评审修复 Chunk B-9）：服务端返回不可信——auth_key 为空
+     * 判失败不落盘；control_url 须 HTTPS 且主机在托管白名单内。校验失败返回
+     * false 且不改现有配置。
+     */
+    private fun applyProvisionResult(ctx: Context, res: JSONObject): Boolean {
+        val authKey = res.optString("auth_key").trim()
+        if (authKey.isEmpty()) {
+            lastResult = "provision response missing auth_key"
+            android.util.Log.w("MikaChannel", "hosted $lastResult")
+            return false
+        }
+        val controlUrl = res.optString("control_url").trim()
+            .ifEmpty { ChannelConfig.HOSTED_CONTROL_URL }
+        val urlError = validateControlUrl(controlUrl)
+        if (urlError != null) {
+            lastResult = "provision control_url rejected: $urlError"
+            android.util.Log.w("MikaChannel", "hosted $lastResult")
+            return false
+        }
+        ChannelConfig.save(ctx, controlUrl, authKey, null)
         ChannelConfig.setMode(ctx, ChannelConfig.MODE_HOSTED)
         lastResult = "ok user=${res.optString("user")}"
+        return true
+    }
+
+    /** 返回 null=合法；非空=拒绝原因。 */
+    private fun validateControlUrl(url: String): String? {
+        val u = try {
+            URL(url)
+        } catch (_: Exception) {
+            return "malformed url"
+        }
+        if (u.protocol != "https") return "not https"
+        if (u.userInfo != null) return "userinfo not allowed"
+        if (u.query != null || u.ref != null) return "query/fragment not allowed"
+        if (u.port != -1 && u.port != 443) return "nonstandard port"
+        val host = u.host.lowercase()
+        if (!isValidHostname(host)) return "bad hostname"
+        // 托管域名为构建注入占位（example.com 系）时无从比对真实白名单，
+        // 格式合法即可（Chunk B-9 口径）；正式构建走下方白名单。
+        val hostedHost = hostOf(ChannelConfig.HOSTED_CONTROL_URL)
+        if (isPlaceholderHost(hostedHost)) return null
+        val exact = setOf(hostedHost, hostOf(ChannelConfig.PROVISION_URL))
+        if (host in exact) return null
+        val parents = exact.mapNotNull { it.substringAfter('.', "").ifEmpty { null } }.toSet()
+        if (parents.any { host.endsWith(".$it") }) return null
+        return "host not in hosted whitelist"
+    }
+
+    private fun hostOf(url: String): String = try {
+        URL(url).host.lowercase()
+    } catch (_: Exception) {
+        ""
+    }
+
+    private fun isPlaceholderHost(host: String): Boolean =
+        host == "example.com" || host.endsWith(".example.com") ||
+            host == "example.org" || host.endsWith(".example.org") ||
+            host == "example.net" || host.endsWith(".example.net")
+
+    private fun isValidHostname(host: String): Boolean {
+        if (host.length !in 4..253 || !host.contains('.')) return false
+        val label = Regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
+        return host.split('.').all { it.length in 1..63 && label.matches(it) }
     }
 
     private fun sha256hex(s: String): String {

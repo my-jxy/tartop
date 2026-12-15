@@ -198,12 +198,9 @@ func runStage4Test(srv *tsnet.Server) {
 	d.check("status_no_token_leak", !leakedTokens, fmt.Sprintf("bootstrap=%v tokens_present=%v", st["bootstrap"], leakedTokens))
 	codeNoAuth, _ := d.req("GET", "/status", nil, false)
 	d.check("status_endpoint_requires_auth", codeNoAuth == 401 || codeNoAuth == 403, fmt.Sprintf("code=%d", codeNoAuth))
-	if app, ok := st["app"].(map[string]any); ok {
-		_, hasA11y := app["a11y_enabled"]
-		d.check("status_has_appstate", hasA11y, fmt.Sprintf("mode=%v a11y=%v battery=%v", app["mode"], app["a11y_enabled"], app["battery_exempt"]))
-	} else {
-		d.check("status_has_appstate", false, "app state missing")
-	}
+	// 引导期最小集不带 appstate（App 侧状态只在已鉴权时合并；配对后在第 3 步复验）
+	_, leakedApp := st["app"]
+	d.check("status_no_appstate_leak", !leakedApp, fmt.Sprintf("bootstrap=%v app_present=%v", st["bootstrap"], leakedApp))
 
 	// 2. 选控制面（自填试点 headscale）
 	pilotURL := env("TS_PILOT_URL", "")
@@ -245,6 +242,13 @@ func runStage4Test(srv *tsnet.Server) {
 		}
 	}
 	d.check("token_listed", myID != "", "id="+myID)
+	// 已鉴权 status 应合并 appstate
+	if app, ok := st["app"].(map[string]any); ok {
+		_, hasA11y := app["a11y_enabled"]
+		d.check("status_has_appstate", hasA11y, fmt.Sprintf("mode=%v a11y=%v battery=%v", app["mode"], app["a11y_enabled"], app["battery_exempt"]))
+	} else {
+		d.check("status_has_appstate", false, "app state missing after pairing")
+	}
 
 	// 4. 操控可用
 	code, out := d.cmd("ping")
@@ -309,6 +313,9 @@ func runStage4Test(srv *tsnet.Server) {
 	d.check("scope_to_read", code == 200 && out["ok"] == true, fmt.Sprintf("code=%d", code))
 	code, out = d.cmd("tap", disp, "540", "1200")
 	d.check("tap_denied_read", code == 403 && out["error"] == "scope_denied", fmt.Sprintf("code=%d err=%v", code, out["error"]))
+	// shrink 是写操作（按任意路径写同名 jpg），只读令牌必须被拒
+	code, out = d.cmd("shrink", "/data/local/tmp/mikaop/shot-"+disp+".jpg")
+	d.check("shrink_denied_read", code == 403 && out["error"] == "scope_denied", fmt.Sprintf("code=%d err=%v", code, out["error"]))
 	code, out = d.reqAdmin("POST", "/config/token/scope", map[string]any{"id": myID, "scope": "control"})
 	d.check("scope_to_control", code == 200 && out["ok"] == true, fmt.Sprintf("code=%d", code))
 	code, _ = d.cmd("tap", disp, "540", "1200")

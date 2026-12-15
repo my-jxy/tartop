@@ -186,7 +186,15 @@ class BootstrapService : Service() {
                 bridgeSend("stop")
                 Thread.sleep(1500)
             } else {
-                if (!daemonAlive) log("daemon alive (bridge ping ok)")
+                if (!daemonAlive) {
+                    log("daemon alive (bridge ping ok)")
+                    // 看门狗重武装（评审修复 Chunk B-3）：关通道时 onDestroy 发过
+                    // watchdog-off，此前无任何发送方发 watchdog-on，重开通道后守护
+                    // 进程看门狗一直解除、服务被杀不再自恢复。首次 ping 成功（
+                    // 不通→通的跃变）经同一文件桥通道发 watchdog-on 重武装。
+                    bridgeSend("watchdog-on")
+                    log("watchdog re-armed (first ping ok)")
+                }
                 daemonAlive = true
                 lastAction = "ping-ok"
                 return
@@ -231,6 +239,10 @@ class BootstrapService : Service() {
             relaunchCount++
             daemonAlive = true
             lastAction = "relaunched"
+            // 新拉起的守护进程看门狗默认武装，仍显式发 watchdog-on 与 ping 跃变
+            // 路径同口径（Chunk B-3），防旧守护进程带 watchdog-off 状态存活时漏武装。
+            bridgeSend("watchdog-on")
+            log("watchdog re-armed (daemon relaunched)")
             // 顺手给自己 WRITE_SECURE_SETTINGS：重启后无线调试若被关，
             // App 能自己把 adb_wifi_enabled 打开（首次自举的钥匙，之后自给自足）
             val grantOut = AdbBootstrap.shell(
@@ -319,7 +331,7 @@ class BootstrapService : Service() {
         }
         val notif = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("挞控")
-            .setContentText("守护进程自举看守中")
+            .setContentText("守护进程自举中")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .build()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

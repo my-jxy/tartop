@@ -1,7 +1,10 @@
 package com.wangzan101.mika.channel
 
+import android.app.NotificationManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import org.json.JSONObject
@@ -37,6 +40,7 @@ object ChannelStatus {
         val lastActivityStatus: Int,
         // auth.json
         val paused: Boolean,
+        val pairedOnce: Boolean,
         val pairingOpen: Boolean,
         val pairingExpiresAtMs: Long,
         val tokens: List<ChannelAuth.TokenInfo>,
@@ -77,7 +81,7 @@ object ChannelStatus {
                 !channelEnabled -> "通道未开启"
                 !serviceRunning -> "通道服务未运行"
                 !childAlive -> "尾网子进程未运行"
-                !statusFresh -> "状态未知（读数已过期）"
+                !statusFresh -> "状态未知（数据已过期）"
                 paused -> "已暂停"
                 !nodeOnline -> "节点未上线"
                 !daemonAlive -> "守护进程未就绪"
@@ -118,6 +122,7 @@ object ChannelStatus {
             lastActivityAtMs = st?.optJSONObject("last_activity")?.optLong("at_ms", 0) ?: 0,
             lastActivityStatus = st?.optJSONObject("last_activity")?.optInt("status", 0) ?: 0,
             paused = auth.optBoolean("paused", false),
+            pairedOnce = auth.optBoolean("pairedOnce", false),
             pairingOpen = pairing != null && now <= pairing.optLong("expiresAtMs", 0),
             pairingExpiresAtMs = pairing?.optLong("expiresAtMs", 0) ?: 0,
             tokens = ChannelAuth.tokens(ctx),
@@ -129,8 +134,7 @@ object ChannelStatus {
             bootstrapRunning = BootstrapService.running,
             bootstrapLastAction = BootstrapService.lastAction,
             a11yEnabled = a11yEnabled(ctx),
-            notifGranted = ctx.checkSelfPermission("android.permission.POST_NOTIFICATIONS") ==
-                PackageManager.PERMISSION_GRANTED,
+            notifGranted = notifGranted(ctx),
             overlayGranted = Settings.canDrawOverlays(ctx),
             batteryExempt = pm?.isIgnoringBatteryOptimizations(ctx.packageName) ?: false,
             wirelessDebuggingOn = try {
@@ -168,7 +172,7 @@ object ChannelStatus {
     }
 
     /**
-     * 权限自检四项（2026-12-14 真机实测补：通知权限被置未授予时岛不露脸，
+     * 权限自检四项（2026-12-14 小柠檬实测补：通知权限被置未授予时岛不露脸，
      * 收尾复核漏查通知）：通知、悬浮窗、无障碍、无线调试自授权。
      * 返回缺项中文名清单，空=四项全绿。壳设置页逐项标红给跳转，
      * 通道启用前缺项明说，appstate 同步给 Muse 侧读。
@@ -182,11 +186,34 @@ object ChannelStatus {
         return out
     }
 
+    /**
+     * 通知自检（评审修复 Chunk B-8）：API<33 无 POST_NOTIFICATIONS 运行时权限，
+     * checkSelfPermission 恒假红——改以通知总开关 areNotificationsEnabled 为准；
+     * API>=33 运行时权限已授但总开关关时同样发不出通知，必须判红（此前假绿）。
+     */
+    fun notifGranted(ctx: Context): Boolean {
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        val masterOn = nm?.areNotificationsEnabled() ?: false
+        if (Build.VERSION.SDK_INT < 33) return masterOn
+        return masterOn &&
+            ctx.checkSelfPermission("android.permission.POST_NOTIFICATIONS") ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    /**
+     * 无障碍自检（评审修复 Chunk B-8）：此前子串 contains(packageName) 会把
+     * 包名前缀相同的其它应用服务误判为已开启。改精确组件匹配：逐项 unflatten
+     * 后比对包名与服务类名全等（短形 pkg/.a11y.X 由 unflatten 展开）。
+     */
     fun a11yEnabled(ctx: Context): Boolean {
         val enabled = Settings.Secure.getString(
             ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
         ) ?: return false
-        return enabled.contains(ctx.packageName)
+        val targetClass = "com.wangzan101.mika.a11y.MikaAccessibilityService"
+        return enabled.split(':').any { entry ->
+            val cn = ComponentName.unflattenFromString(entry.trim()) ?: return@any false
+            cn.packageName == ctx.packageName && cn.className == targetClass
+        }
     }
 
     /** 相对时间文案（读数新鲜度用）。 */

@@ -183,6 +183,9 @@ func main() {
 	}
 	// 守护进程侧敏感自查清单（通道请求执行前复核用），启动与名单变更时刷新。
 	writeSensitiveGuardFile()
+	// 启动时开屏登记对账（清守护进程重启遗留的僵尸登记）：守护进程可能还没
+	// 拉起，异步跑不挡监听；open 前还会再同步对账一次。
+	go reconcileDisplayOwners()
 	log.Printf("LISTENING tailnet :%s", port)
 	log.Fatal(http.Serve(ln, mux))
 }
@@ -497,6 +500,15 @@ func cmdTimeout(argv []string) time.Duration {
 	case "waitfor":
 		if len(argv) > 3 {
 			if ms, err := strconv.Atoi(argv[3]); err == nil {
+				// 钳制到 300s（与守护进程 waitFor 的 coerceIn(0, 300_000) 同口径，
+				// 小号评审 b0e32e5 修复）：超限钳制不拒绝，避免只读令牌用超大
+				// timeout 把 handler 挂任意久；handleCmd 转发前同样钳制 argv。
+				if ms < 0 {
+					ms = 0
+				}
+				if ms > 300_000 {
+					ms = 300_000
+				}
 				return time.Duration(ms)*time.Millisecond + 15*time.Second
 			}
 		}
@@ -545,7 +557,7 @@ func handleCmd(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	// 只读 close 校验：只能关自己开的屏（2026-12-14 产品决定）；操控令牌可关任意屏。
+	// 只读 close 校验：只能关自己开的屏（2026-12-14 小柠檬定）；操控令牌可关任意屏。
 	if req.Argv[0] == "close" && tok.Scope != "control" {
 		disp := ""
 		if len(req.Argv) >= 2 {
@@ -563,9 +575,10 @@ func handleCmd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// open 限额（防只读令牌无限开屏耗尽显示资源）：每令牌至多 4 块、全局至多 8 块；
-	// 尺寸参数夹紧到合理范围。
+	// 尺寸参数夹紧到合理范围。计数前先与守护进程实际屏列表对账，清掉守护进程
+	// 重启遗留的僵尸登记（见 reconcileDisplayOwners）。
 	if req.Argv[0] == "open" {
-		owners := loadDisplayOwners()
+		owners := reconcileDisplayOwners()
 		mine := 0
 		for _, o := range owners {
 			if o == tok.ID {
@@ -594,6 +607,20 @@ func handleCmd(w http.ResponseWriter, r *http.Request) {
 		clamp(1, 240, 4096)
 		clamp(2, 240, 4096)
 		clamp(3, 120, 640)
+	}
+	// waitfor 超时钳制（小号评审 b0e32e5 修复）：argv[3] 钳制到 300_000ms
+	// （与 cmdTimeout、守护进程同口径），超限钳制不拒绝；转发给守护进程与
+	// 活动记录都用钳制后的值。
+	if req.Argv[0] == "waitfor" && len(req.Argv) > 3 {
+		if ms, err := strconv.Atoi(req.Argv[3]); err == nil {
+			if ms < 0 {
+				ms = 0
+			}
+			if ms > 300_000 {
+				ms = 300_000
+			}
+			req.Argv[3] = strconv.Itoa(ms)
+		}
 	}
 	// type 协议（F3）：通道侧收原始文本（argv[2:] 以空格拼回），统一 base64 后
 	// 交守护进程；守护进程只认 base64 单 token。旧客户端若已传 base64 单 token，

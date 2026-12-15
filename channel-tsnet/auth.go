@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -198,11 +199,13 @@ func sha256hex(s string) string {
 }
 
 // 命令分级：read=只读（读树/截图/状态查询），其余白名单命令归 control。
-// 2026-12-14 产品决定：open 放给只读（只读需开屏才能读树）；close 只读可跑，
+// 2026-12-14 小柠檬定：open 放给只读（只读需开屏才能读树）；close 只读可跑，
 // 但只能关自己开的屏（见下方开屏归属登记）；closeall 仍归 control。
+// shrink 不归 read：守护进程侧按任意传入路径写同名 .jpg，是写操作，归操控级
+// （小号评审 b0e32e5 修复）。
 var readCommands = map[string]bool{
 	"ping": true, "tree": true, "shot": true, "shotjpg": true, "shotfull": true,
-	"top": true, "waitfor": true, "shrink": true,
+	"top": true, "waitfor": true,
 	"open": true, "close": true,
 }
 
@@ -282,6 +285,55 @@ func forgetAllDisplays() {
 	dispMu.Lock()
 	defer dispMu.Unlock()
 	saveDisplayOwners(map[string]string{})
+}
+
+func snapshotDisplayOwners() map[string]string {
+	dispMu.Lock()
+	defer dispMu.Unlock()
+	return loadDisplayOwners()
+}
+
+// reconcileDisplayOwners 开屏登记对账（小号评审 b0e32e5 修复）：open 配额按
+// displays.json 登记计数，守护进程重启后旧屏已不存在、登记却永不清，攒满
+// 8 个后 open 永久被拒。守护进程 ping 回报实际 display 列表（MikaCtl 的
+// "displays" 字段），据此清掉登记中不存在的僵尸条目，返回对账后的登记。
+// 守护进程不可达或未报 displays（旧版）时不清登记、原样返回——宁可配额
+// 暂时偏严，也不能凭猜测把活屏的归属清掉（只读 close 校验依赖归属）。
+// 调用点：open 配额计数前（同步）与子进程启动时（异步，见 main.go）。
+func reconcileDisplayOwners() map[string]string {
+	body, status := execMikaCmd([]string{"ping"})
+	if status != http.StatusOK {
+		return snapshotDisplayOwners()
+	}
+	var out map[string]any
+	if err := json.Unmarshal(body, &out); err != nil {
+		return snapshotDisplayOwners()
+	}
+	raw, ok := out["displays"].([]any)
+	if !ok {
+		return snapshotDisplayOwners()
+	}
+	actual := map[string]bool{}
+	for _, v := range raw {
+		if f, ok := v.(float64); ok {
+			actual[strconv.Itoa(int(f))] = true
+		}
+	}
+	dispMu.Lock()
+	defer dispMu.Unlock()
+	owners := loadDisplayOwners()
+	pruned := 0
+	for disp := range owners {
+		if !actual[disp] {
+			delete(owners, disp)
+			pruned++
+		}
+	}
+	if pruned > 0 {
+		saveDisplayOwners(owners)
+		log.Printf("reconcileDisplayOwners: pruned %d zombie registrations, %d remain", pruned, len(owners))
+	}
+	return owners
 }
 
 func writeJSONErr(w http.ResponseWriter, status int, code string, extra map[string]any) {
@@ -455,7 +507,7 @@ var (
 
 // ---- 敏感应用禁区 ----
 // 首版名单（可维护常量表）：主流银行、支付、政务类。命中时拒绝读树/截图/点按/滑动/输入/按键/启动。
-// 名单口径（2026-12-14 产品决定）：只禁银行类与支付/金融类；
+// 名单口径（2026-12-14 小柠檬定）：只禁银行类与支付/金融类；
 // 微信整包、12306、政务类放行，不设 cn.gov. 前缀规则。
 // 名单正本在 auth.json 的 sensitive 字段（界面壳与命令 API 改同一份，互相同步）；
 // 下表为首次种子（auth.json 无 sensitive 时使用并回写）。

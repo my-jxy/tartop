@@ -58,7 +58,7 @@ class PairInputReceiver : BroadcastReceiver() {
                 .build()
             val notif = Notification.Builder(ctx, CHANNEL_ID)
                 .setContentTitle("挞控需要配对")
-                .setContentText("在无线调试配对对话框看到 6 位码后，点此输入（不要切走对话框）")
+                .setContentText("在无线调试配对对话框中看到 6 位码后点此输入，不要切换对话框")
                 .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
                 .addAction(action)
                 .setAutoCancel(false)

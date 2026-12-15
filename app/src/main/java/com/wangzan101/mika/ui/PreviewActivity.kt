@@ -144,7 +144,7 @@ class PreviewActivity : Activity() {
             if (syncingSwitch) return@setOnCheckedChangeListener
             if (checked) {
                 if (!Settings.canDrawOverlays(this)) {
-                    floatHint.text = "悬浮窗未授权:需先用 appops 授予 SYSTEM_ALERT_WINDOW,再打开开关"
+                    floatHint.text = "悬浮窗未授权，请在系统设置中允许后打开开关"
                     floatHint.visibility = View.VISIBLE
                     syncingSwitch = true
                     floatSwitch.isChecked = false
@@ -178,7 +178,7 @@ class PreviewActivity : Activity() {
         syncingSwitch = false
         if (want) {
             if (!Settings.canDrawOverlays(this)) {
-                floatHint.text = "悬浮窗未授权:需先用 appops 授予 SYSTEM_ALERT_WINDOW,再打开开关"
+                floatHint.text = "悬浮窗未授权，请在系统设置中允许后打开开关"
                 floatHint.visibility = View.VISIBLE
             } else {
                 floatHint.visibility = View.GONE

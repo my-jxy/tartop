@@ -156,13 +156,22 @@ object ChannelAuth {
 
     // ---- 敏感应用禁区（与 Go 闸门共用 auth.json 的 sensitive 字段，壳与 API 改同一份） ----
 
+    /**
+     * 当前禁区名单：与 Go 侧 loadAuth 同口径合并——文件名单为底，默认表新增
+     * 条目补入，用户主动移除过的默认条目（sensitive_removed）不加回。
+     * 文件无 sensitive 字段时用默认表（Go sensitiveList 同口径）。
+     */
     fun sensitiveEntries(ctx: Context): List<SensitiveApps.Entry> {
-        val arr = load(ctx).optJSONArray("sensitive") ?: return SensitiveApps.entries
+        val st = load(ctx)
+        val arr = st.optJSONArray("sensitive") ?: return SensitiveApps.entries
+        val removed = removedSet(st)
         val out = mutableListOf<SensitiveApps.Entry>()
+        val have = mutableSetOf<String>()
         for (i in 0 until arr.length()) {
             val e = arr.optJSONObject(i) ?: continue
             val pkg = e.optString("pkg")
             if (pkg.isEmpty()) continue
+            have.add(pkg)
             out.add(
                 SensitiveApps.Entry(
                     pkg,
@@ -171,20 +180,51 @@ object ChannelAuth {
                 )
             )
         }
+        SensitiveApps.entries.forEach { d ->
+            if (d.pkg !in have && d.pkg !in removed) out.add(d)
+        }
         return out
     }
 
+    private fun removedSet(st: JSONObject): Set<String> {
+        val arr = st.optJSONArray("sensitive_removed") ?: return emptySet()
+        val out = mutableSetOf<String>()
+        for (i in 0 until arr.length()) {
+            val p = arr.optString(i)
+            if (p.isNotEmpty()) out.add(p)
+        }
+        return out
+    }
+
+    /** 写入用名单数组：文件名单（无则默认表种子）+ 默认表未移除的新增条目，与 Go mutateAuth 的 loadAuth 合并同口径。 */
     private fun sensitiveArray(st: JSONObject): JSONArray {
-        st.optJSONArray("sensitive")?.let { return it }
+        val removed = removedSet(st)
         val arr = JSONArray()
-        SensitiveApps.entries.forEach {
-            arr.put(JSONObject().put("pkg", it.pkg).put("name", it.name).put("group", it.group))
+        val have = mutableSetOf<String>()
+        val existing = st.optJSONArray("sensitive")
+        if (existing != null) {
+            for (i in 0 until existing.length()) {
+                val e = existing.optJSONObject(i) ?: continue
+                val pkg = e.optString("pkg")
+                if (pkg.isEmpty()) continue
+                have.add(pkg)
+                arr.put(
+                    JSONObject().put("pkg", pkg)
+                        .put("name", e.optString("name", pkg))
+                        .put("group", e.optString("group", "自定义"))
+                )
+            }
+        }
+        SensitiveApps.entries.forEach { d ->
+            if (d.pkg !in have && d.pkg !in removed) {
+                arr.put(JSONObject().put("pkg", d.pkg).put("name", d.name).put("group", d.group))
+            }
         }
         return arr
     }
 
     fun addSensitive(ctx: Context, pkg: String, name: String, group: String) {
-        mutate(ctx) { st ->
+        val ok = mutate(ctx) { st ->
             val arr = sensitiveArray(st)
             var replaced = false
             for (i in 0 until arr.length()) {
@@ -202,18 +242,55 @@ object ChannelAuth {
                 )
             }
             st.put("sensitive", arr)
+            // 重新加入时清掉移除记账（与 Go config.go 同口径，Chunk B-4）。
+            val keptRemoved = JSONArray()
+            removedSet(st).forEach { if (it != pkg) keptRemoved.put(it) }
+            if (keptRemoved.length() > 0) st.put("sensitive_removed", keptRemoved)
+            else st.remove("sensitive_removed")
         }
+        if (ok) writeSensitiveGuard(ctx)
     }
 
     fun removeSensitive(ctx: Context, pkg: String) {
-        mutate(ctx) { st ->
+        var found = false
+        val ok = mutate(ctx) { st ->
             val arr = sensitiveArray(st)
             val kept = JSONArray()
             for (i in 0 until arr.length()) {
                 val e = arr.optJSONObject(i) ?: continue
-                if (e.optString("pkg") != pkg) kept.put(e)
+                if (e.optString("pkg") == pkg) found = true else kept.put(e)
             }
             st.put("sensitive", kept)
+            // 默认条目被主动移除时记账（与 Go config.go 同口径，Chunk B-4）：
+            // 此前壳删默认条目不记账，Go loadAuth 合并默认表时把条目加回（复活）。
+            // 删除只许手机端（壳本路径）；API 侧只许添加由 Go 侧落实。
+            if (found && SensitiveApps.entries.any { it.pkg == pkg }) {
+                val removed = removedSet(st).toMutableSet()
+                removed.add(pkg)
+                val removedArr = JSONArray()
+                removed.forEach { removedArr.put(it) }
+                st.put("sensitive_removed", removedArr)
+            }
+        }
+        if (ok && found) writeSensitiveGuard(ctx)
+    }
+
+    /**
+     * 刷新守护进程第二道闸清单 sensitive-guard.txt（Chunk B-4）：壳改名单后
+     * 此前只有 Go 侧写此文件，壳删条目后守护进程仍按旧清单拦截（或反之）。
+     * 格式与 Go writeSensitiveGuardFile 同口径：桥目录（App 专属外部目录
+     * mikaop-bridge）下一行一个包名、末尾换行，临时文件+改名原子替换。
+     */
+    private fun writeSensitiveGuard(ctx: Context) {
+        try {
+            val ext = ctx.getExternalFilesDir(null) ?: return
+            val dir = File(ext, "mikaop-bridge").apply { mkdirs() }
+            val names = sensitiveEntries(ctx).map { it.pkg }
+            val tmp = File(dir, "sensitive-guard.txt.tmp")
+            tmp.writeText(names.joinToString("\n") + "\n")
+            tmp.renameTo(File(dir, "sensitive-guard.txt"))
+        } catch (e: Exception) {
+            android.util.Log.w("ChannelAuth", "sensitive guard write: ${e.message}")
         }
     }
 

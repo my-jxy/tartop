@@ -115,7 +115,8 @@ func readJSONFile(path string) map[string]any {
 
 // GET /config/status：合并尾网状态 + auth.json + App 侧状态，现读现回。
 // 鉴权（S3）：需任意有效令牌（暂停时仍可读）；引导期只回最小集
-// （ok/暂停/配对开关/节点在线），不回令牌清单与对端地址。
+// （ok/暂停/配对开关/节点在线），不回令牌清单、对端地址，也不合并 App 侧
+// 状态 appstate（无障碍/电池/无线调试等属已鉴权信息，小号评审 b0e32e5 修复）。
 // 只读令牌只看到自己的令牌条目与总数，操控令牌看全部。
 func handleConfigStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
@@ -165,8 +166,11 @@ func handleConfigStatus(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if app := readJSONFile(appStatePath()); app != nil {
-		out["app"] = app
+	// appstate 只在已鉴权时合并；引导期（tok=nil）最小集不带 App 侧状态。
+	if tok != nil {
+		if app := readJSONFile(appStatePath()); app != nil {
+			out["app"] = app
+		}
 	}
 	if ack := readJSONFile(configAckPath()); ack != nil && tok != nil {
 		out["last_config_ack"] = ack

@@ -151,7 +151,9 @@
             </intent-filter>
         </activity>
 
-        <activity android:name=".ui.PreviewActivity" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|uiMode|density" android:exported="true" android:label="虚拟屏预览" android:theme="@android:style/Theme.Material.NoActionBar">
+        <!-- 预览页调用方只有自家 IslandService 通知 PendingIntent 与 FloatWindowService（同 uid），
+             无外部/守护进程直达入口：关导出，第三方包名发 Intent 直接被拒（评审修复 Chunk B-10）。 -->
+        <activity android:name=".ui.PreviewActivity" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|uiMode|density" android:exported="false" android:label="虚拟屏预览" android:theme="@android:style/Theme.Material.NoActionBar">
         </activity>
 
         <service android:name=".a11y.MikaAccessibilityService" android:exported="true" android:label="@string/app_name" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
@@ -166,7 +168,13 @@
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="virtual_display_floating_preview" />
         </service>
 
-        <service android:name=".ui.IslandService" android:exported="true" android:foregroundServiceType="specialUse">
+        <!-- 岛服务必须 exported：守护进程以 shell 身份经 IActivityManager/am 直发 Intent。
+             加 DUMP 权限门收窄（评审修复 Chunk B-10）：DUMP 为 signature|privileged|development，
+             shell uid 持有（dumpsys 同理）、自家 PendingIntent 同 uid 放行、第三方应用拿不到此权限
+             （除非用户用 adb 主动 pm grant，那已是 adb 信任域）。TOGGLE_MODE 等敏感 action 由此在
+             AMS 层挡住第三方伪造；服务内拿不到原始调用方 uid（onStartCommand 的 Binder 调用方是系统），
+             故不用服务内 uid 校验、不用每安装令牌（守护进程不在本 Chunk 改动范围，令牌方案落不了地）。 -->
+        <service android:name=".ui.IslandService" android:exported="true" android:permission="android.permission.DUMP" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="island_status_glow" />
         </service>
 
@@ -206,7 +214,13 @@
             </intent-filter>
         </receiver>
         <receiver android:name=".channel.PairInputReceiver" android:exported="false" />
-        <activity android:name=".channel.ChannelTestActivity" android:exported="true" android:label="通道测试" />
+        <!-- 通道测试入口（评审修复 Chunk B-1）：实际调用方只有 adb 验收脚本（adb shell am start）
+             与人工调试，无应用内入口。exported=false 与签名权限 CHANNEL_PAIR 都会把 adb shell 一并拒掉
+             （shell 既非同 uid、也不持有签名权限），验收拨号器读配对码走此页会断。故保留 exported=true
+             并加 DUMP 权限门：shell uid 持有 DUMP、adb 验收照常；第三方应用拿不到 DUMP（signature|
+             privileged|development，非签名/特权应用不可得，用户 adb pm grant 除外），发 Intent 被 AMS 拒。
+             若后续验收改走通道命令触发配对，可再收紧为 exported=false。 -->
+        <activity android:name=".channel.ChannelTestActivity" android:exported="true" android:permission="android.permission.DUMP" android:label="通道测试" />
         <activity android:name=".channel.ShellActivity" android:exported="true" android:label="挞控" android:theme="@android:style/Theme.Material.NoActionBar" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|uiMode|density">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

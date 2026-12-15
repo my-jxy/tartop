@@ -41,10 +41,12 @@ internal fun ShellService.exec(vararg cmd: String): Int = sh(*cmd).first
  * 输出在单独线程里读,卡住的命令不会把 binder 线程永远堵住。
  */
 internal fun ShellService.sh(vararg cmd: String): Pair<Int, String> {
+    // 日志只记程序名与参数规模:argv 里可能带包名、文本等内容,全文进 logcat 是泄露面。
+    val label = "${cmd.firstOrNull() ?: "?"} (+${(cmd.size - 1).coerceAtLeast(0)} args, ${cmd.sumOf { it.length }} chars)"
     val p = try {
         ProcessBuilder(*cmd).redirectErrorStream(true).start()
     } catch (t: Throwable) {
-        Log.w(TAG, "exec ${cmd.joinToString(" ")} failed", t)
+        Log.w(TAG, "exec $label failed: ${t.javaClass.simpleName}")
         return -1 to ""
     }
     val output = AtomicReference("")
@@ -52,7 +54,7 @@ internal fun ShellService.sh(vararg cmd: String): Pair<Int, String> {
         .apply { isDaemon = true; start() }
     if (!p.waitFor(CMD_TIMEOUT_S, TimeUnit.SECONDS)) {
         p.destroyForcibly()
-        Log.w(TAG, "exec ${cmd.joinToString(" ")} timed out")
+        Log.w(TAG, "exec $label timed out")
         return -1 to ""
     }
     reader.join(READER_JOIN_MS)

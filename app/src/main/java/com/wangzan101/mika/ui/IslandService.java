@@ -32,6 +32,18 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 
+/**
+ * 悬浮岛服务。导出面（评审修复 Chunk B-10）：Manifest exported=true +
+ * DUMP 权限门。调用方只有守护进程（shell 身份经 IActivityManager/am 直发）
+ * 与自家通知 PendingIntent；DUMP 为 signature|privileged|development，
+ * shell 持有、自家同 uid 放行、第三方应用拿不到（用户 adb pm grant 除外，
+ * 那已是 adb 信任域）。已知敞口与缓解：伪造 SHOW 只能改岛文案（sanitize
+ * 限短句）、TOGGLE_MODE 会翻虚拟/真屏模式——两者现均被 AMS 权限门挡在
+ * 第三方之外；shell/root 本就可操控全机，不在本门防护范围。服务内拿不到
+ * 原始调用方 uid（onStartCommand 的 Binder 调用方是系统），故不用服务内
+ * uid 校验；每安装令牌方案需守护进程配合带令牌，守护进程不在本 Chunk
+ * 改动范围，待其可改时再叠加。
+ */
 public class IslandService extends Service {
     public static final String ACTION_SHOW = "com.an.tartop.island.SHOW";
     public static final String ACTION_HIDE = "com.an.tartop.island.HIDE";
@@ -42,9 +54,14 @@ public class IslandService extends Service {
     // 守护进程自动上岛不带 glow extra → 不改此值,仍按「默认不开光圈」的原规矩
     private static final String PREFS = "island_state";
     private static final String KEY_GLOW = "glow_enabled";
+    // 操作会话状态落盘（2026-12-15 岛消失修复）：服务被更新/系统重启后，
+    // 岛本体（通知+超级岛芯片）须按上次会话自动恢复，不等下一次 SHOW。
+    // 光圈窗仍守会话制（重启不自动亮窗），只恢复岛本体。
+    private static final String KEY_WORKING = "island_working";
+    private static final String KEY_TEXT = "island_text";
     private static final int NOTIF_ID = 9202;
     // 单通知(2026-12-12 回退定版):2026-12-11 的双通知实验(9202 芯片+
-    // 9203 玻璃卡)已撤,定版就用 v0.1.55 的单通知形态。双通知
+    // 9203 玻璃卡)已撤,小柠檬定版就用 v0.1.55 的单通知形态。双通知
     // 在锁屏会被 HyperOS 渲染成两张同文案卡片、芯片卡无按钮,实证
     // 不可用(2026-12-12 锁屏截图)。9203 只保留作旧版残留清理用:
     // 发岛与收岛时一并 cancel,保证升级后不留孤儿卡。
@@ -107,7 +124,7 @@ public class IslandService extends Service {
     private boolean glowEnabled = false;
     // 本次服务会话内光圈窗是否已被显式打开(SHOW glow=true 或通知按钮开)。
     // 服务重启后为 false:偏好恢复不自动亮窗——光圈只在操控进行时亮
-    // (2026-12-14 真机实测:偏好 true 时服务重启没人操控也亮一圈)。
+    // (2026-12-14 小柠檬实测:偏好 true 时服务重启没人操控也亮一圈)。
     private boolean glowSession = false;
 
     /** 光圈窗此刻是否应亮着:偏好开且本会话已显式打开。 */
@@ -130,6 +147,15 @@ public class IslandService extends Service {
             new NotificationChannel(CHANNEL, "小兔挞操作提示", NotificationManager.IMPORTANCE_HIGH));
         nm.createNotificationChannel(
             new NotificationChannel(CHANNEL_CHIP, "小兔挞小岛", NotificationManager.IMPORTANCE_LOW));
+        // 服务重启恢复岛本体：上次会话未 HIDE 时直接重挂岛通知与芯片。
+        android.content.SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (sp.getBoolean(KEY_WORKING, false)) {
+            String t = sp.getString(KEY_TEXT, null);
+            if (t != null) lastText = t;
+            working = true;
+            islandVisible = true;
+            postIsland();
+        }
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -141,6 +167,8 @@ public class IslandService extends Service {
         String action = intent != null ? intent.getAction() : null;
         if (ACTION_HIDE.equals(action)) {
             working = false;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putBoolean(KEY_WORKING, false).apply();
             mainHandler.removeCallbacks(shortRevert);
             lastShort = null;
             shortUntil = 0L;
@@ -237,6 +265,8 @@ public class IslandService extends Service {
             }
         }
         working = true;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putBoolean(KEY_WORKING, true).putString(KEY_TEXT, lastText).apply();
         if (intent != null && intent.hasExtra("glow")) {
             glowEnabled = intent.getBooleanExtra("glow", false);
             glowSession = glowEnabled; // 显式 glow=true 才算本会话打开光圈窗
@@ -400,7 +430,7 @@ public class IslandService extends Service {
      *  不让按钮点了像没反应。 */
     private void openOverlaySettings() {
         mainHandler.post(() -> android.widget.Toast.makeText(this,
-            "挞控需要悬浮窗权限,请在设置里打开", android.widget.Toast.LENGTH_LONG).show());
+            "挞控需要悬浮窗权限，请在设置中开启", android.widget.Toast.LENGTH_LONG).show());
         try {
             Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 android.net.Uri.parse("package:" + getPackageName()));
@@ -435,19 +465,6 @@ public class IslandService extends Service {
             .setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setContentIntent(pi);
-
-        // 单通知同时带 promoted 芯片(ShortCriticalText 分时复用)与大卡
-        // 三个按钮(v0.1.55 定版形态):锁屏与通知页都只有这一张卡。
-        if (Build.VERSION.SDK_INT >= 36) {
-            String st = smallIslandText();
-            String sct = st.length() > 10 ? st.substring(0, 10) : st;
-            b.setShortCriticalText(sct);
-            try {
-                Notification.Builder.class
-                    .getMethod("setRequestPromotedOngoing", boolean.class)
-                    .invoke(b, true);
-            } catch (Exception ignored) {}
-        }
         // Island action buttons: toggle the floating preview window and the
         // virtual/real screen mode; both intents come back to this service.
         boolean floatOn = FloatWindowService.Companion.isEnabledPref(this);
@@ -471,6 +488,19 @@ public class IslandService extends Service {
         b.addAction(new Notification.Action.Builder(
             Icon.createWithResource(this, R.drawable.ic_island),
             glowOn() ? "关光圈" : "开光圈", glowPi).build());
+
+        // 单通知同时带 promoted 芯片(ShortCriticalText 分时复用)与大卡
+        // 三个按钮(v0.1.55 定版形态):锁屏与通知页都只有这一张卡。
+        if (Build.VERSION.SDK_INT >= 36) {
+            String st = smallIslandText();
+            String sct = st.length() > 10 ? st.substring(0, 10) : st;
+            b.setShortCriticalText(sct);
+            try {
+                Notification.Builder.class
+                    .getMethod("setRequestPromotedOngoing", boolean.class)
+                    .invoke(b, true);
+            } catch (Exception ignored) {}
+        }
         return b.build();
     }
 

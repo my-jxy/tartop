@@ -11,7 +11,6 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
-import android.graphics.Outline
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -23,13 +22,12 @@ import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewOutlineProvider
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
-import com.wangzan101.mika.R
 import org.json.JSONObject
 import java.io.File
 import kotlin.math.abs
@@ -61,6 +59,13 @@ import kotlin.math.abs
  *   分支原因、解码成败与文件长度),真机排查占位问题时看 logcat 定位。
  *
  * 悬浮窗权限 SYSTEM_ALERT_WINDOW 未授予时服务直接自停(预览页开关处有降级提示)。
+ *
+ * 出口纪律(2026-12-15 真机全屏困死事故后定死):悬浮层吃掉全部触摸时,
+ * 用户必须永远有走得掉的路——虚拟屏关闭后本服务自动收窗自停(见 tick 的
+ * closedSinceMs 宽限);全屏时返回键与双击都能退出;关闭按钮最小 48dp
+ * 热区带不透明底衬。任何新形态不得削弱这三条。全屏时按钮行必须下移
+ * 避开状态栏条带:HyperOS 状态栏窗口会截走条带内的点按,按钮贴顶等于
+ * 没有按钮(2026-12-15 真机实证),见 applyTopBarPadding。
  */
 class FloatWindowService : Service() {
 
@@ -88,21 +93,18 @@ class FloatWindowService : Service() {
     private lateinit var wm: WindowManager
     private lateinit var params: WindowManager.LayoutParams
     private lateinit var root: FrameLayout
-    private lateinit var card: FrameLayout
-    private lateinit var handleBar: TextView
     private lateinit var imageView: ImageView
     private lateinit var placeholderView: TextView
     private lateinit var topBar: LinearLayout
     private lateinit var resizeHandle: TextView
     private lateinit var tabLabel: TextView
-    private lateinit var tabIcon: ImageView
-    private var controlsShown = false
-    private val hideControlsRunnable = Runnable { setControlsShown(false) }
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var mode = Mode.NORMAL
     private var screenW = 0
     private var screenH = 0
+    // 状态栏 inset 高度(px),全屏时按钮行靠它下移避开状态栏条带
+    private var statusBarInsetTop = 0
     // 贴边/全屏前保存的几何,还原时用
     private var savedGeom: IntArray? = null
     private var userResized = false
@@ -110,6 +112,11 @@ class FloatWindowService : Service() {
 
     @Volatile private var renderRunning = false
     private var renderThread: Thread? = null
+    // 虚拟屏已关闭的起始时刻(0=未关闭)。关闭持续超过宽限期就自动收窗自停:
+    // 小窗是「看虚拟屏」的,屏没了窗还全屏糊在主屏上吃触摸,是会把普通用户
+    // 困死在手机外的陷阱(2026-12-15 真机事故:收尾关屏后全屏悬浮层残留)。
+    private var closedSinceMs = 0L
+    private var lastFullscreenTapMs = 0L
     private var shownLiveAt = -1L
     private var shownPngAt = -1L
     private var shownBitmap: Bitmap? = null
@@ -125,13 +132,18 @@ class FloatWindowService : Service() {
         // 诊断(tag MikaFloat):把本服务实际使用的预览目录绝对路径打出来,与守护进程的
         // 镜像落点、预览页的读点对不对得上,真机看 logcat 一行便知。
         Log.i(LTAG, "service onCreate: previewDir=${previewDir()?.absolutePath} baseDir=$BASE_DIR_PATH")
+        // FGS 纪律(与 IslandService 同口径):被 startForegroundService 拉起时
+        // 5 秒内必须 startForeground,任何分支都不能跳过,否则系统抛
+        // ForegroundServiceDidNotStartInTimeException 杀进程。先无条件进前台,
+        // 无权限再 stopForeground+stopSelf 干净退出。
+        startForegroundCompat()
         if (!Settings.canDrawOverlays(this)) {
             // 未授权不硬上:关掉持久化开关,预览页会给出降级提示
             setEnabledPref(this, false)
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
         }
-        startForegroundCompat()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         updateScreenSize()
         buildWindow()
@@ -164,7 +176,12 @@ class FloatWindowService : Service() {
             params.y = params.y.coerceIn(0, (screenH - params.height).coerceAtLeast(0))
             runCatching { wm.updateViewLayout(root, params) }
         } else if (::root.isInitialized) {
-            params.width = screenW; params.height = screenH; params.x = 0; params.y = 0
+            params.width = WindowManager.LayoutParams.MATCH_PARENT
+            params.height = WindowManager.LayoutParams.MATCH_PARENT
+            params.x = 0; params.y = 0
+            // 形态变化后状态栏 inset 可能变,重算并重排按钮行
+            statusBarInsetTop = computeStatusBarInsetTop()
+            applyTopBarPadding()
             runCatching { wm.updateViewLayout(root, params) }
         }
     }
@@ -186,7 +203,7 @@ class FloatWindowService : Service() {
         val notif: Notification = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.presence_video_online)
             .setContentTitle("虚拟屏悬浮小窗")
-            .setContentText("正在显示虚拟屏画面,点此打开预览页")
+            .setContentText("虚拟屏画面显示中，点此打开预览页")
             .setContentIntent(openPreview)
             .setOngoing(true)
             .build()
@@ -218,113 +235,100 @@ class FloatWindowService : Service() {
         }
     }
 
+    /**
+     * 状态栏 inset 高度:优先 WindowInsets.statusBars 的 top(忽略可见性,
+     * 全屏沉浸时状态栏藏起来也照样避开),取不到退回系统 status_bar_height 资源。
+     */
+    private fun computeStatusBarInsetTop(): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val top = runCatching {
+                wm.currentWindowMetrics.windowInsets
+                    .getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
+            }.getOrDefault(0)
+            if (top > 0) return top
+        }
+        val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (resId > 0) resources.getDimensionPixelSize(resId) else 0
+    }
+
+    /**
+     * 按钮行顶部内边距:全屏时 = 状态栏 inset + 6dp 边距,按钮整行落在
+     * 状态栏条带之下才点得到(HyperOS 状态栏窗口截走条带内点按,
+     * 2026-12-15 真机实证);普通模式维持原来的 2dp,布局不动。
+     */
+    private fun applyTopBarPadding() {
+        if (!::topBar.isInitialized) return
+        val topPad = if (mode == Mode.FULLSCREEN) statusBarInsetTop + dp(6) else dp(2)
+        topBar.setPadding(dp(6), topPad, dp(6), dp(2))
+    }
+
     private fun windowBackground(radiusDp: Float): GradientDrawable = GradientDrawable().apply {
         setColor(0xF2141418.toInt())
         cornerRadius = dp(radiusDp.toInt()).toFloat()
-        setStroke(dp(1), 0x33FFFFFF)
-    }
-
-    private fun styleCard(radiusDp: Int) {
-        card.background = windowBackground(radiusDp.toFloat())
-        card.clipToOutline = true
-        card.outlineProvider = object : ViewOutlineProvider() {
-            override fun getOutline(view: View, outline: Outline) {
-                outline.setRoundRect(0, 0, view.width, view.height, dp(radiusDp).toFloat())
-            }
-        }
-        card.elevation = dp(16).toFloat()
-    }
-
-    private fun setControlsShown(show: Boolean) {
-        controlsShown = show
-        mainHandler.removeCallbacks(hideControlsRunnable)
-        val target = if (show && mode == Mode.NORMAL) 1f else 0f
-        topBar.animate().alpha(target).setDuration(160).start()
-        if (::handleBar.isInitialized) handleBar.animate().alpha(if (show) 0f else 1f).setDuration(160).start()
-        resizeHandle.animate().alpha(target).setDuration(160).start()
-        topBar.isClickable = show
-        resizeHandle.isClickable = show
-        if (show) mainHandler.postDelayed(hideControlsRunnable, 2600)
+        setStroke(dp(1), 0x66FFFFFF)
     }
 
     private fun buildWindow() {
         root = FrameLayout(this).apply {
-            setPadding(dp(14), dp(14), dp(14), dp(14))
-            clipChildren = false
-            clipToPadding = false
+            background = windowBackground(12f)
+            clipToOutline = true
         }
-        card = FrameLayout(this)
-        styleCard(24)
-        root.addView(card, FrameLayout.LayoutParams(-1, -1))
         imageView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             visibility = View.GONE
         }
-        card.addView(imageView, FrameLayout.LayoutParams(-1, -1))
+        root.addView(imageView, FrameLayout.LayoutParams(-1, -1))
         placeholderView = TextView(this).apply {
             text = "虚拟屏未开启"
             setTextColor(Color.LTGRAY)
             textSize = 14f
             gravity = Gravity.CENTER
         }
-        card.addView(placeholderView, FrameLayout.LayoutParams(-1, -1))
+        root.addView(placeholderView, FrameLayout.LayoutParams(-1, -1))
 
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setBackgroundColor(0x59000000)
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+        }
+        // 出口按钮必须大且显眼:全屏悬浮层吃掉全部触摸时,这是用户唯一的
+        // 出口,小字形小热区等于没有出口。最小 48dp 热区 + 不透明底衬。
+        fun exitButton(label: String, onClick: () -> Unit) = TextView(this).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            textSize = 18f
             gravity = Gravity.CENTER
-            setPadding(dp(14), dp(6), dp(14), dp(6))
+            minWidth = dp(48)
+            minHeight = dp(48)
             background = GradientDrawable().apply {
-                cornerRadius = dp(22).toFloat()
-                setColor(0xE62B2B30.toInt())
+                setColor(0xCC1A1A1E.toInt())
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), 0x99FFFFFF.toInt())
             }
-            elevation = dp(8).toFloat()
-            alpha = 0f
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setOnClickListener { onClick() }
         }
-        val btnFull = TextView(this).apply {
-            text = "▣"
-            setTextColor(Color.WHITE)
-            textSize = 16f
-            gravity = Gravity.CENTER
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            setOnClickListener { toggleFullscreen() }
-        }
-        val btnClose = TextView(this).apply {
-            text = "✕"
-            setTextColor(Color.WHITE)
-            textSize = 16f
-            gravity = Gravity.CENTER
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            setOnClickListener {
-                setEnabledPref(this@FloatWindowService, false)
-                stopSelf()
-            }
+        val btnFull = exitButton("⛶") { toggleFullscreen() }
+        val btnClose = exitButton("✕") {
+            setEnabledPref(this@FloatWindowService, false)
+            stopSelf()
         }
         topBar.addView(btnFull)
         topBar.addView(btnClose)
-        card.addView(topBar, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(10) })
-
-        handleBar = TextView(this).apply {
-            text = "•••"
-            setTextColor(0xE6FFFFFF.toInt())
-            textSize = 13f
-            gravity = Gravity.CENTER
-            setShadowLayer(dp(3).toFloat(), 0f, dp(1).toFloat(), 0x99000000.toInt())
-            setOnClickListener { setControlsShown(true) }
-        }
-        card.addView(handleBar, FrameLayout.LayoutParams(dp(52), dp(24), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-            topMargin = dp(2)
-        })
+        root.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+        statusBarInsetTop = computeStatusBarInsetTop()
+        applyTopBarPadding()
 
         resizeHandle = TextView(this).apply {
             text = "⤢"
             setTextColor(0xCCFFFFFF.toInt())
             textSize = 15f
             gravity = Gravity.CENTER
-            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0x66000000) }
+            setBackgroundColor(0x40000000)
             setPadding(dp(8), dp(4), dp(8), dp(4))
-            alpha = 0f
         }
-        card.addView(resizeHandle, FrameLayout.LayoutParams(dp(44), dp(36), Gravity.BOTTOM or Gravity.END))
+        root.addView(resizeHandle, FrameLayout.LayoutParams(dp(44), dp(36), Gravity.BOTTOM or Gravity.END))
 
         tabLabel = TextView(this).apply {
             text = "屏"
@@ -333,32 +337,49 @@ class FloatWindowService : Service() {
             gravity = Gravity.CENTER
             visibility = View.GONE
         }
-        card.addView(tabLabel, FrameLayout.LayoutParams(-1, -1))
-        tabIcon = ImageView(this).apply {
-            setImageResource(R.drawable.island_avatar)
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            visibility = View.GONE
-            clipToOutline = true
-            outlineProvider = object : ViewOutlineProvider() {
-                override fun getOutline(view: View, outline: Outline) {
-                    outline.setOval(0, 0, view.width, view.height)
-                }
-            }
-        }
-        card.addView(tabIcon, FrameLayout.LayoutParams(dp(54), dp(54), Gravity.CENTER))
+        root.addView(tabLabel, FrameLayout.LayoutParams(-1, -1))
 
         val startW = (screenW * 0.45f).toInt().coerceAtLeast(dp(160))
         val startH = (startW * 1.6f).toInt().coerceAtMost((screenH * 0.62f).toInt())
         params = WindowManager.LayoutParams(
             startW, startH,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = dp(12)
             y = dp(96)
+            // 不吃系统 insets:默认 fitTypes 会把窗体整体下推状态栏高度,
+            // 全屏时窗高=屏高再叠 150px 偏移,底部直接溢出屏幕外
+            // (2026-12-15 真机 dumpsys 实证 frame=[0,150][1220,2806])。
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                fitInsetsTypes = 0
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+        }
+        // 返回键出口:普通模式窗体不可聚焦,进全屏时摘掉 NOT_FOCUSABLE
+        // 并请求焦点,返回键先退全屏、再按直接关窗。手势返回在全屏
+        // 悬浮层上同样走 KEYCODE_BACK。
+        root.isFocusable = true
+        root.isFocusableInTouchMode = true
+        root.setOnKeyListener { _, keyCode, ev ->
+            if (keyCode == android.view.KeyEvent.KEYCODE_BACK &&
+                ev.action == android.view.KeyEvent.ACTION_DOWN
+            ) {
+                if (mode == Mode.FULLSCREEN) {
+                    toggleFullscreen()
+                } else {
+                    setEnabledPref(this@FloatWindowService, false)
+                    stopSelf()
+                }
+                true
+            } else {
+                false
+            }
         }
         attachGestures()
         wm.addView(root, params)
@@ -370,7 +391,19 @@ class FloatWindowService : Service() {
         // 机身拖动(贴边状态下只许竖直挪 + 点按弹回;全屏禁拖)
         val bodyTouch = View.OnTouchListener { _, ev ->
             when (mode) {
-                Mode.FULLSCREEN -> false
+                // 全屏双击退出:按钮之外再给一条不用找按钮的出口
+                Mode.FULLSCREEN -> {
+                    if (ev.actionMasked == MotionEvent.ACTION_UP) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastFullscreenTapMs < 350L) {
+                            lastFullscreenTapMs = 0L
+                            toggleFullscreen()
+                        } else {
+                            lastFullscreenTapMs = now
+                        }
+                    }
+                    true
+                }
                 Mode.COLLAPSED_LEFT, Mode.COLLAPSED_RIGHT -> collapsedTouch(ev)
                 Mode.NORMAL -> dragTouch(ev, allowSnap = true)
             }
@@ -378,8 +411,6 @@ class FloatWindowService : Service() {
         imageView.setOnTouchListener(bodyTouch)
         placeholderView.setOnTouchListener(bodyTouch)
         tabLabel.setOnTouchListener(bodyTouch)
-        tabIcon.setOnTouchListener(bodyTouch)
-        card.setOnTouchListener(bodyTouch)
         // 右下角缩放手柄
         resizeHandle.setOnTouchListener { _, ev ->
             if (mode != Mode.NORMAL) return@setOnTouchListener false
@@ -410,18 +441,14 @@ class FloatWindowService : Service() {
     private var resizeStartX = 0f; private var resizeStartY = 0f
     private var collapsedStartY = 0; private var collapsedStartRawY = 0f
     private var collapsedMoved = false
-    private var dragMoved = false
 
     private fun dragTouch(ev: MotionEvent, allowSnap: Boolean): Boolean {
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 dragStartX = params.x; dragStartY = params.y
                 dragStartRawX = ev.rawX; dragStartRawY = ev.rawY
-                dragMoved = false
-                setControlsShown(true)
             }
             MotionEvent.ACTION_MOVE -> {
-                if (abs(ev.rawX - dragStartRawX) > dp(6) || abs(ev.rawY - dragStartRawY) > dp(6)) dragMoved = true
                 params.x = (dragStartX + (ev.rawX - dragStartRawX).toInt())
                     .coerceIn(-params.width / 3, screenW - params.width * 2 / 3)
                 params.y = (dragStartY + (ev.rawY - dragStartRawY).toInt())
@@ -430,7 +457,6 @@ class FloatWindowService : Service() {
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (allowSnap) maybeCollapse()
-                if (mode == Mode.NORMAL) setControlsShown(true)
             }
         }
         return true
@@ -448,23 +474,18 @@ class FloatWindowService : Service() {
 
     private fun collapse(to: Mode) {
         savedGeom = intArrayOf(params.x, params.y, params.width, params.height)
-        // 系统小窗式贴边:胶囊本体 56×56dp,中心压在屏幕边缘,只露半截与半个图标。
-        // root 四周有 14dp 透明阴影边距,故窗口 84×84dp,横向再外移 42dp。
-        val tabW = dp(84); val tabH = dp(84)
+        val tabW = dp(30); val tabH = dp(110)
         params.width = tabW
         params.height = tabH
         params.y = params.y.coerceIn(0, (screenH - tabH).coerceAtLeast(0))
-        params.x = if (to == Mode.COLLAPSED_LEFT) -dp(42) else screenW - dp(42)
+        params.x = if (to == Mode.COLLAPSED_LEFT) -tabW / 2 else screenW - tabW / 2
         mode = to
         imageView.visibility = View.GONE
         placeholderView.visibility = View.GONE
         topBar.visibility = View.GONE
         resizeHandle.visibility = View.GONE
-        tabLabel.visibility = View.GONE
-        tabIcon.visibility = View.VISIBLE
-        handleBar.visibility = View.GONE
-        setControlsShown(false)
-        styleCard(28)
+        tabLabel.visibility = View.VISIBLE
+        root.background = windowBackground(8f)
         runCatching { wm.updateViewLayout(root, params) }
     }
 
@@ -475,12 +496,21 @@ class FloatWindowService : Service() {
         params.x = if (mode == Mode.COLLAPSED_LEFT) dp(8) else (screenW - params.width - dp(8)).coerceAtLeast(0)
         mode = Mode.NORMAL
         tabLabel.visibility = View.GONE
-        tabIcon.visibility = View.GONE
-        handleBar.visibility = View.VISIBLE
         topBar.visibility = View.VISIBLE
         resizeHandle.visibility = View.VISIBLE
-        styleCard(24)
-        setControlsShown(true)
+        // 展开必须把画面/占位恢复出来:贴边时两者被设 GONE,渲染循环在贴边
+        // 期间只更新 shownBitmap 不上屏,画面没变时 tick 又走 same_stamp 提前
+        // 返回——不恢复就展开成空白窗,只有按钮浮在空白上还能点。
+        val bmp = shownBitmap
+        if (bmp != null) {
+            imageView.setImageBitmap(bmp)
+            imageView.visibility = View.VISIBLE
+            placeholderView.visibility = View.GONE
+        } else {
+            imageView.visibility = View.GONE
+            placeholderView.visibility = View.VISIBLE
+        }
+        root.background = windowBackground(12f)
         runCatching { wm.updateViewLayout(root, params) }
     }
 
@@ -509,25 +539,31 @@ class FloatWindowService : Service() {
         if (mode == Mode.FULLSCREEN) {
             val g = savedGeom ?: return
             params.x = g[0]; params.y = g[1]; params.width = g[2]; params.height = g[3]
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
             mode = Mode.NORMAL
             resizeHandle.visibility = View.VISIBLE
-            handleBar.visibility = View.VISIBLE
-            root.setPadding(dp(14), dp(14), dp(14), dp(14))
-            styleCard(24)
+            root.background = windowBackground(12f)
         } else if (mode == Mode.NORMAL) {
             savedGeom = intArrayOf(params.x, params.y, params.width, params.height)
-            params.x = 0; params.y = 0; params.width = screenW; params.height = screenH
+            // 全屏用 MATCH_PARENT 而不是像素屏高:像素值叠 insets 偏移会溢出屏外
+            params.x = 0; params.y = 0
+            params.width = WindowManager.LayoutParams.MATCH_PARENT
+            params.height = WindowManager.LayoutParams.MATCH_PARENT
+            params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
             mode = Mode.FULLSCREEN
+            // 全屏按钮行下移避开状态栏条带(见 applyTopBarPadding);进全屏时
+            // 重算 inset,防旋转/折叠等形态变化后旧值不准
+            statusBarInsetTop = computeStatusBarInsetTop()
+            Log.i(LTAG, "enter fullscreen: statusBarInsetTop=$statusBarInsetTop topBarTopPad=${statusBarInsetTop + dp(6)}")
             resizeHandle.visibility = View.GONE
-            handleBar.visibility = View.GONE
-            setControlsShown(false)
-            root.setPadding(0, 0, 0, 0)
-            styleCard(0)
-            card.setBackgroundColor(Color.BLACK)
+            root.background = null
+            root.setBackgroundColor(Color.BLACK)
         } else {
             return
         }
+        applyTopBarPadding()
         runCatching { wm.updateViewLayout(root, params) }
+        if (mode == Mode.FULLSCREEN) root.requestFocus()
     }
 
     // ---------- 帧流 ----------
@@ -628,8 +664,22 @@ class FloatWindowService : Service() {
             }
             diag(now, "pick=placeholder reason=$reason status=${statusHitPath ?: "none"} open=$open live=$live updatedAgeMs=$ageMs")
             showPlaceholder()
+            // 虚拟屏没了,小窗必须自己走:明确 open=false 是守护进程亲口说
+            // 屏已关,3 秒宽限防开关瞬间抖动;读不到状态/心跳过期可能是
+            // 守护进程死了,给 20 秒确认。到期收窗自停并关掉开关,绝不
+            // 留一块全屏占位糊在主屏上等用户自己找关闭按钮。
+            if (closedSinceMs == 0L) closedSinceMs = now
+            val graceMs = if (st != null && !open) 3000L else 20000L
+            if (now - closedSinceMs >= graceMs) {
+                Log.i(LTAG, "display closed ($reason) for ${now - closedSinceMs}ms, dismissing float window")
+                mainHandler.post {
+                    setEnabledPref(this@FloatWindowService, false)
+                    stopSelf()
+                }
+            }
             return
         }
+        closedSinceMs = 0L
         val candidates = frameCandidates(live)
         if (candidates.isEmpty()) {
             diag(now, "pick=none reason=dir_null status=${statusHitPath ?: "none"} open=$open live=$live updatedAgeMs=$ageMs")

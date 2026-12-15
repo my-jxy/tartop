@@ -20,9 +20,8 @@ object ChannelConfig {
     const val MODE_OFFICIAL = "official"
     const val MODE_CUSTOM = "custom"
     const val MODE_HOSTED = "hosted"
-    // 托管端点：公开源码用占位域名，正式托管构建注入真实地址（headscale 控制面与领钥匙服务）。
-    const val HOSTED_CONTROL_URL = "https://hs.example.com"
-    const val PROVISION_URL = "https://prov.example.com"
+    const val HOSTED_CONTROL_URL = "https://hs.mybb-jy.top"
+    const val PROVISION_URL = "https://prov.mybb-jy.top"
 
     /** 阶段 0 定版默认：自建 headscale。正式化域名待发布前拍板，测试期由配对/测试入口写入。 */
     const val DEFAULT_CONTROL_URL = ""
@@ -41,12 +40,27 @@ object ChannelConfig {
 
     fun isEnabled(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_ENABLED, false)
 
+    @Synchronized
     fun save(ctx: Context, controlUrl: String?, authKey: String?, hostname: String?) {
         val e = prefs(ctx).edit()
         if (controlUrl != null) e.putString(KEY_CONTROL_URL, controlUrl)
         if (authKey != null) e.putString(KEY_AUTH_KEY, authKey)
         if (hostname != null) e.putString(KEY_HOSTNAME, hostname)
         e.commit()
+    }
+
+    /**
+     * 一次性 authkey 入网成功后清除（评审修复 Chunk B-7）：只在当前钥匙仍等于
+     * 子进程启动时那把时才清。看门狗判定 Running 与配置写入（壳/配置 API 换新钥匙）
+     * 在不同线程，若无条件清会把刚写入的新钥匙误删。与 save 同锁，比对+清除原子完成。
+     * 返回 true=已清除；false=当前钥匙已被替换（新钥匙保留）或本就为空。
+     */
+    @Synchronized
+    fun clearAuthKeyIfCurrent(ctx: Context, expected: String): Boolean {
+        if (expected.isEmpty()) return false
+        if (authKey(ctx) != expected) return false
+        save(ctx, null, "", null)
+        return true
     }
 
     fun setEnabled(ctx: Context, v: Boolean) {

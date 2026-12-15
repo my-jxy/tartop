@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -163,29 +164,33 @@ class ShellActivity : ComponentActivity() {
 
     // ---------------- 动作 ----------------
 
-    private fun setChannelEnabled(on: Boolean) {
-        if (on) {
-            // 权限自检门（2026-12-14 真机实测补）：启用前四项缺哪项明说，
-            // 不许静默开启后岛不露脸/读不了界面还查不出原因。
-            val missing = ChannelStatus.missingPermissions(ChannelStatus.snapshot(this))
-            if (missing.isNotEmpty()) {
-                android.app.AlertDialog.Builder(this)
-                    .setTitle("权限自检未通过")
-                    .setMessage(
-                        "还缺 ${missing.size} 项：${missing.joinToString("、")}。\n" +
-                            "缺通知岛不露脸，缺悬浮窗光圈与小窗出不来，缺无障碍读不了界面，" +
-                            "缺无线调试自授权重启后通道不能自己恢复。\n" +
-                            "建议先补齐再开启，也可以仍要开启（自检清单在设置页）。"
-                    )
-                    .setPositiveButton("去补齐") { _, _ -> page = 3; refresh() }
-                    .setNegativeButton("仍要开启") { _, _ -> doSetChannelEnabled(true) }
-                    .setNeutralButton("取消", null)
-                    .show()
-                refresh()
-                return
-            }
+    /**
+     * 权限自检门（2026-12-14 小柠檬实测补，评审修复 Chunk B-8 扩到配对页三条
+     * 路径）：动作前四项缺哪项明说，不许静默开启后岛不露脸/读不了界面还查不出
+     * 原因。缺项时弹窗给「去补齐/仍要继续/取消」，全绿直接执行。
+     */
+    private fun permissionGate(action: () -> Unit) {
+        val missing = ChannelStatus.missingPermissions(ChannelStatus.snapshot(this))
+        if (missing.isEmpty()) {
+            action()
+            return
         }
-        doSetChannelEnabled(on)
+        android.app.AlertDialog.Builder(this)
+            .setTitle("权限自检未通过")
+            .setMessage(
+                "还缺 ${missing.size} 项：${missing.joinToString("、")}。\n" +
+                    "缺项会影响岛、光圈、读界面或重启后恢复。可以在设置页逐项补齐。"
+            )
+            .setPositiveButton("去补齐") { _, _ -> page = 3; refresh() }
+            .setNegativeButton("仍要继续") { _, _ -> action() }
+            .setNeutralButton("取消", null)
+            .show()
+        refresh()
+    }
+
+    private fun setChannelEnabled(on: Boolean) {
+        if (on) permissionGate { doSetChannelEnabled(true) }
+        else doSetChannelEnabled(false)
     }
 
     private fun doSetChannelEnabled(on: Boolean) {
@@ -200,36 +205,43 @@ class ShellActivity : ComponentActivity() {
         refresh()
     }
 
-    // 配置变更后必须重启服务：子进程环境（控制面/钥匙）在拉起时定死，
-    // 只 start 已运行的服务不会让子进程换新配置。
+    // 配置变更后必须重启子进程：子进程环境（控制面/钥匙）在拉起时定死，
+    // 只 start 已运行的服务不会让子进程换新配置。切控制面必须清 tsnet 状态：
+    // 旧状态的节点密钥是向旧控制面注册的，带着换控制面会 NoState + authkey
+    // 被忽略/判无效（2026-12-14 模拟器冒烟实测）。
+    // 串行切换（评审修复 Chunk B-6）：此前 stopService 后立即删状态+start，
+    // stop 是异步的、旧子进程可能回写复活旧状态。改走 TsnetService 串行入口：
+    // 运行中置清状态标记+重启子进程，监督循环在子进程退出后清状态再拉起。
     private fun restartChannel() {
         ChannelConfig.setEnabled(this, true)
-        TsnetService.stop(this)
-        // 切控制面必须清 tsnet 状态:旧状态的节点密钥是向旧控制面注册的,
-        // 带着换控制面会 NoState + authkey 被忽略/判无效,子进程重启循环也恢复不了
-        // (2026-12-14 模拟器冒烟实测;配置 API 路径靠 TsnetService.pendingStateClear,
-        // 壳直切路径此前漏清)。服务已停、子进程已退出,此时删不会被回写复活。
-        java.io.File(filesDir, "channel/tsnet-state").deleteRecursively()
-        TsnetService.start(this)
+        TsnetService.requestRestart(this, clearState = true, reason = "shell control-plane switch")
         BootstrapService.start(this)
         refresh()
     }
 
     private fun applyOfficial() {
+        permissionGate { doApplyOfficial() }
+    }
+
+    private fun doApplyOfficial() {
         customExpanded = false
         ChannelConfig.setMode(this, ChannelConfig.MODE_OFFICIAL)
         ChannelConfig.save(this, "", "", null)
         restartChannel()
-        pairHint = "已切到官方控制面。等几秒后下方会出现登录链接，扫码或点开登录你的 Tailscale 账号。"
+        pairHint = "已切换到官方控制面。登录链接生成后在下方显示，扫码或点开登录 Tailscale 账号。"
     }
 
     private fun applyCustom() {
-        customExpanded = false
         val url = customUrl.trim()
         if (url.isEmpty()) {
-            pairHint = "先填你的 headscale 地址（https://…）。"
+            pairHint = "请填写 headscale 地址（https://…）。"
             return
         }
+        permissionGate { doApplyCustom(url) }
+    }
+
+    private fun doApplyCustom(url: String) {
+        customExpanded = false
         ChannelConfig.setMode(this, ChannelConfig.MODE_CUSTOM)
         ChannelConfig.save(this, url, customKey.trim(), customHost.trim().ifEmpty { null })
         restartChannel()
@@ -238,8 +250,13 @@ class ShellActivity : ComponentActivity() {
 
     private fun applyHosted() {
         if (hostedBusy) return
+        permissionGate { doApplyHosted() }
+    }
+
+    private fun doApplyHosted() {
+        if (hostedBusy) return
         hostedBusy = true
-        hostedHint = "正在生成配对码并向托管服务领钥匙…"
+        hostedHint = "正在生成配对码并向托管服务领取钥匙…"
         val scope = if (pairScopeIndex == 0) "control" else "read"
         val code = ChannelAuth.openPairing(this, scope, ChannelAuth.HOSTED_PAIR_TTL_MS)
         pairCode = code
@@ -250,9 +267,9 @@ class ShellActivity : ComponentActivity() {
                 hostedBusy = false
                 if (ok) {
                     restartChannel()
-                    hostedHint = "托管入网钥匙已领到，通道启动中。把上面的配对码告诉你的 Muse 完成配对。"
+                    hostedHint = "入网钥匙已领取，通道启动中。把配对码告诉你的 Muse，完成配对。"
                 } else {
-                    hostedHint = "托管服务暂时没通（${HostedProvision.lastResult}）。配对码已生成，可稍后重试，或改用官方扫码登录。"
+                    hostedHint = "托管服务连接失败。配对码已生成，可重试，或改用官方扫码登录。"
                 }
                 refresh()
             }
@@ -262,7 +279,7 @@ class ShellActivity : ComponentActivity() {
     private fun openPairing() {
         val scope = if (pairScopeIndex == 0) "control" else "read"
         pairCode = ChannelAuth.openPairing(this, scope)
-        pairHint = "配对码 5 分钟内有效。把这 6 位数告诉你的 Muse，它提交校验后拿到令牌。"
+        pairHint = "配对码 5 分钟内有效。把 6 位数告诉你的 Muse，校验通过后它会拿到令牌。"
         refresh()
     }
 
@@ -274,6 +291,29 @@ class ShellActivity : ComponentActivity() {
                 startActivity(Intent(Settings.ACTION_SETTINGS))
             } catch (_: Exception) {
             }
+        }
+    }
+
+    /**
+     * 通知补齐入口（Chunk B-8）：API>=33 且运行时权限未授时走运行时申请；
+     * API<33 无运行时权限、或权限已授但总开关关时，运行时申请弹不出框，
+     * 改去应用通知设置页开总开关。
+     */
+    private fun requestNotifOrSettings() {
+        val runtimeGranted = Build.VERSION.SDK_INT < 33 ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        if (Build.VERSION.SDK_INT >= 33 && !runtimeGranted) {
+            notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        try {
+            startActivity(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            )
+        } catch (_: Exception) {
+            openAppSettings()
         }
     }
 
@@ -507,6 +547,7 @@ class ShellActivity : ComponentActivity() {
         val s = snap
         LazyColumn(modifier = modifier.padding(horizontal = 12.dp), contentPadding = padding) {
             item { StatusHero(s) }
+            item { BootstrapBanner(s) }
             item {
                 SectionTitle(text = "通道状态", first = true)
                 Card {
@@ -515,10 +556,10 @@ class ShellActivity : ComponentActivity() {
                             BasicComponent(title = "正在读取…", summary = "稍等")
                         } else {
                             val freshNote = if (s.statusWrittenAtMs > 0) {
-                                "读数更新于 ${ChannelStatus.relTime(s.statusWrittenAtMs, s.takenAtMs)}" +
+                                "更新于 ${ChannelStatus.relTime(s.statusWrittenAtMs, s.takenAtMs)}" +
                                     if (s.statusFresh) "" else "（已过期）"
                             } else {
-                                "子进程尚未写出状态"
+                                "暂无状态数据"
                             }
                             StatusRow(
                                 "尾网节点",
@@ -527,7 +568,7 @@ class ShellActivity : ComponentActivity() {
                                     s.selfIps.isNotEmpty() ->
                                         s.selfIps.joinToString("、") +
                                             if (s.relay.isNotEmpty()) " · 中继 ${s.relay}" else " · 直连"
-                                    else -> "尚未拿到尾网地址"
+                                    else -> "暂无尾网地址"
                                 },
                                 when {
                                     !s.channelEnabled -> 1
@@ -559,7 +600,13 @@ class ShellActivity : ComponentActivity() {
                                 "守护进程",
                                 when {
                                     s.daemonAlive -> "运行中，可执行操控"
-                                    s.bootstrapRunning -> "自举中（${s.bootstrapLastAction}）"
+                                    s.bootstrapRunning -> "自举中：" + when (s.bootstrapLastAction) {
+                                        "ping-ok" -> "守护进程已响应"
+                                        "adb-connect-failed" -> "无线调试连接失败"
+                                        "relaunched" -> "已重新拉起守护进程"
+                                        "relaunch-failed" -> "重新拉起失败"
+                                        else -> "启动中"
+                                    }
                                     else -> "未运行"
                                 },
                                 if (s.daemonAlive) 0 else 1,
@@ -582,7 +629,7 @@ class ShellActivity : ComponentActivity() {
                                         text = if (permMissing.isEmpty()) {
                                             "4/4 已就绪（通知、悬浮窗、无障碍、无线调试自授权）"
                                         } else {
-                                            "缺 ${permMissing.size} 项：${permMissing.joinToString("、")}——点这里去补"
+                                            "缺 ${permMissing.size} 项：${permMissing.joinToString("、")}，点此补齐"
                                         },
                                         fontSize = 13.sp,
                                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -595,34 +642,34 @@ class ShellActivity : ComponentActivity() {
                                 if (s.lastActivityAtMs > 0) {
                                     "${s.lastActivityDetail} · ${ChannelStatus.relTime(s.lastActivityAtMs, s.takenAtMs)}"
                                 } else {
-                                    "暂无（还没有 Muse 经通道发过命令）"
+                                    "暂无记录"
                                 },
                                 if (s.lastActivityAtMs > 0) 0 else 2,
                             )
                             RowDivider()
-                            StatusRow("读数时间", freshNote, if (s.statusFresh) 0 else 2)
+                            StatusRow("状态更新", freshNote, if (s.statusFresh) 0 else 2)
                         }
                     }
                 }
             }
             if (s != null) {
                 val missing = mutableListOf<Pair<String, () -> Unit>>()
-                if (!s.a11yEnabled) missing.add("开启无障碍（读界面靠它）" to {
+                if (!s.a11yEnabled) missing.add("开启无障碍" to {
                     openSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS)
                 })
-                if (!s.notifGranted) missing.add("允许通知（配对与保活提醒）" to {
-                    notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                if (!s.notifGranted) missing.add("允许通知" to {
+                    requestNotifOrSettings()
                 })
-                if (!s.overlayGranted) missing.add("允许悬浮窗（光圈与小窗靠它）" to {
+                if (!s.overlayGranted) missing.add("允许悬浮窗" to {
                     openOverlaySettings()
                 })
-                if (!s.secureSettingsGranted) missing.add("无线调试自授权（重启后自己恢复通道）" to {
+                if (!s.secureSettingsGranted) missing.add("无线调试自授权" to {
                     openSettings(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
                 })
-                if (!s.batteryExempt) missing.add("忽略电池优化（防系统杀通道）" to {
+                if (!s.batteryExempt) missing.add("忽略电池优化" to {
                     requestBatteryExempt()
                 })
-                if (!s.wirelessDebuggingOn && !s.daemonAlive) missing.add("开启无线调试（守护进程自举）" to {
+                if (!s.wirelessDebuggingOn && !s.daemonAlive) missing.add("开启无线调试" to {
                     openSettings(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
                 })
                 if (missing.isNotEmpty()) {
@@ -639,7 +686,7 @@ class ShellActivity : ComponentActivity() {
                                     Spacer(Modifier.height(10.dp))
                                 }
                                 Text(
-                                    text = "这几步是系统权限，挞控自己开不了，只能带你去设置页点。点完回来会自动刷新。",
+                                    text = "这些是系统权限，需在系统设置中开启。完成后返回本页会自动刷新。",
                                     fontSize = 13.sp,
                                 )
                             }
@@ -704,8 +751,8 @@ class ShellActivity : ComponentActivity() {
                 )
                 if (s != null && s.statusWrittenAtMs > 0) {
                     Text(
-                        text = "状态读数 ${ChannelStatus.relTime(s.statusWrittenAtMs, s.takenAtMs)}更新" +
-                            if (s.statusFresh) "" else "（已过期，通道子进程可能没在跑）",
+                        text = "状态更新于 ${ChannelStatus.relTime(s.statusWrittenAtMs, s.takenAtMs)}" +
+                            if (s.statusFresh) "" else "（已过期）",
                         fontSize = 12.sp,
                     )
                 }
@@ -719,29 +766,34 @@ class ShellActivity : ComponentActivity() {
     private fun PairPage(modifier: Modifier, padding: PaddingValues) {
         val s = snap
         LazyColumn(modifier = modifier.padding(horizontal = 12.dp), contentPadding = padding) {
+            item { BootstrapBanner(s) }
             item {
-                SectionTitle(text = "控制面（三选一）", first = true)
+                SectionTitle(text = "控制面", first = true)
                 Card {
                     Column {
                         ModeRow(
                             title = "官方 Tailscale 扫码登录",
-                            summary = "海外及已有 Tailscale 账号推荐：用你自己的账号入网",
+                            summary = "用自己的 Tailscale 账号入网，适合海外使用",
                             selected = s?.mode == ChannelConfig.MODE_OFFICIAL,
                             onClick = { applyOfficial() },
+                            confirmWhenSelected = "已在使用官方控制面。重新选用会清除登录状态并生成新的登录链接，需要重新扫码登录。",
                         )
                         RowDivider()
                         ModeRow(
                             title = "托管（国内推荐）",
-                            summary = "不用注册账号，挞控自动入网；协调服务器在北京，海外用可能绕、不稳",
+                            summary = "不用注册账号，自动入网；协调服务器在北京，海外使用可能不稳定",
                             selected = s?.mode == ChannelConfig.MODE_HOSTED,
                             onClick = { applyHosted() },
+                            confirmWhenSelected = "已在使用托管控制面。重新选用会重新领取钥匙入网，并清除现有入网状态。",
                         )
                         RowDivider()
                         ModeRow(
                             title = "自填 ControlURL",
-                            summary = "用你自己的 headscale，进阶选项",
+                            summary = "使用自己的 headscale",
                             selected = s?.mode == ChannelConfig.MODE_CUSTOM,
                             onClick = { customExpanded = true },
+                            // 自填行点击只展开表单、不切模式，无需确认。
+                            confirmWhenSelected = null,
                         )
                     }
                 }
@@ -753,7 +805,7 @@ class ShellActivity : ComponentActivity() {
                         Column(modifier = Modifier.padding(16.dp)) {
                             if (s.loginUrl.isNotEmpty()) {
                                 Text(
-                                    text = "扫码或点开链接，用你的 Tailscale 账号批准这台手机入网。批准后回到这里，节点会自己上线。",
+                                    text = "扫码或打开链接，用 Tailscale 账号批准这台手机入网。批准后节点自动上线。",
                                     fontSize = 14.sp,
                                 )
                                 Spacer(Modifier.height(12.dp))
@@ -766,7 +818,7 @@ class ShellActivity : ComponentActivity() {
                                 ) { Text(text = "打开登录链接") }
                             } else {
                                 Text(
-                                    text = "登录链接还没生成。确认通道已开启，等几秒再刷新；一直没有的话检查网络后重开一次通道。",
+                                    text = "登录链接还没生成。确认通道已开启，稍等几秒再刷新；仍没有时检查网络，并重新开启通道。",
                                     fontSize = 14.sp,
                                 )
                                 Spacer(Modifier.height(12.dp))
@@ -786,8 +838,8 @@ class ShellActivity : ComponentActivity() {
                     Card {
                         Column(modifier = Modifier.padding(16.dp)) {
                             Text(
-                                text = "托管走挞控在北京的协调服务器，手机自动领钥匙入网，不用注册任何账号。流量端到端加密，协调服务器只管牵线，看不到你的屏幕内容。\n\n" +
-                                    "协调在北京不影响速度：真正传数据的路不绕北京——能打洞就直连，打不通走官方中继就近选点。海外用户连北京协调可能绕或不稳，选官方扫码登录更合适。",
+                                text = "不用注册账号，手机自动领取钥匙入网。协调服务器在北京，只负责牵线，不传数据；流量端到端加密，协调服务器看不到屏幕内容。\n\n" +
+                                    "连接走直连或就近中继，速度不受协调位置影响。海外使用建议选官方扫码登录。",
                                 fontSize = 14.sp,
                             )
                             Spacer(Modifier.height(12.dp))
@@ -890,13 +942,12 @@ class ShellActivity : ComponentActivity() {
                 }
             }
             item {
-                SectionTitle(text = "嫌慢？自建中继")
+                SectionTitle(text = "自建中继")
                 Card {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Text(
-                            text = "先说清：传数据的路不绕协调服务器。能打洞就直连，打不通走 Tailscale 官方公共 DERP 中继、就近选点，所以选哪个控制面不影响速度。\n\n" +
-                                "打洞失败要绕中继时，官方中继在国内没有节点，可能会慢。嫌慢可以自建中继：准备一台有公网 IP 的服务器，部署 derper（开 443 和 UDP 3478、配好域名证书），" +
-                                "再用自己的 headscale 把 derpMap 指向这台中继，挞控里选「自填 ControlURL」填你的 headscale 地址即可。",
+                            text = "直连失败时会走 Tailscale 官方中继，国内没有节点，可能偏慢。\n\n" +
+                                "可以自己部署 derper（需公网 IP 与域名证书，开放 443 与 UDP 3478），在自建 headscale 中配置 derpMap，再在上方选「自填 ControlURL」填入地址。",
                             fontSize = 14.sp,
                         )
                     }
@@ -906,7 +957,13 @@ class ShellActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun ModeRow(title: String, summary: String, selected: Boolean, onClick: () -> Unit) {
+    private fun ModeRow(
+        title: String,
+        summary: String,
+        selected: Boolean,
+        onClick: () -> Unit,
+        confirmWhenSelected: String? = null,
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -918,8 +975,46 @@ class ShellActivity : ComponentActivity() {
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                 )
             }
-            Button(onClick = onClick) { Text(text = if (selected) "使用中" else "选用") }
+            // 「使用中」误点防护（评审修复 Chunk B-5）：已选中行再点会重走切换
+            // 并清登录状态，先弹确认说明后果；未选中行直接选用。
+            Button(onClick = {
+                if (selected && confirmWhenSelected != null) {
+                    android.app.AlertDialog.Builder(this@ShellActivity)
+                        .setTitle("已在使用中")
+                        .setMessage(confirmWhenSelected)
+                        .setPositiveButton("确定继续") { _, _ -> onClick() }
+                        .setNegativeButton("取消", null)
+                        .show()
+                } else {
+                    onClick()
+                }
+            }) { Text(text = if (selected) "使用中" else "选用") }
         }
+    }
+
+    /**
+     * 引导期明示（评审修复 Chunk B-11）：首次配对完成前（未 pairedOnce 且
+     * 零令牌）通道处于引导期，尾网内节点可发起配对；主页与配对页各显一行。
+     * 吊销全部后 pairedOnce 保持 true、引导窗口不重开，此时不显示。
+     */
+    @Composable
+    private fun BootstrapBanner(s: ChannelStatus.Snapshot?) {
+        if (s == null || s.pairedOnce || s.tokens.isNotEmpty()) return
+        Card {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    text = "首次配对前，尾网内节点可发起配对",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "首次配对完成后自动关闭，之后只有持令牌的 Muse 能接入。",
+                    fontSize = 13.sp,
+                )
+            }
+        }
+        Spacer(Modifier.height(12.dp))
     }
 
     @Composable
@@ -977,7 +1072,7 @@ class ShellActivity : ComponentActivity() {
                         if (toks.isEmpty()) {
                             BasicComponent(
                                 title = "暂无令牌",
-                                summary = "还没有 Muse 与这台手机配对过",
+                                summary = "尚无 Muse 与本机配对",
                             )
                         }
                         toks.forEachIndexed { i, t ->
@@ -1032,7 +1127,7 @@ class ShellActivity : ComponentActivity() {
                                 if (revokeArmed) {
                                     Spacer(Modifier.height(8.dp))
                                     Text(
-                                        text = "吊销后所有已配对的 Muse 立刻连不上，需要重新配对。",
+                                        text = "吊销后，已配对的 Muse 将无法连接，需重新配对。",
                                         fontSize = 13.sp,
                                     )
                                 }
@@ -1047,7 +1142,7 @@ class ShellActivity : ComponentActivity() {
                     Column {
                         BasicComponent(
                             title = "银行与支付类应用不许操控",
-                            summary = "命中名单的应用，通道拒绝读界面、截图与点按，防误操作资金类应用",
+                            summary = "名单中的应用不允许读取界面、截图或点按",
                         )
                         val entries = ChannelAuth.sensitiveEntries(this@ShellActivity)
                         entries.groupBy { it.group }.forEach { (group, list) ->
@@ -1079,7 +1174,7 @@ class ShellActivity : ComponentActivity() {
                             TextField(
                                 value = sensPkg,
                                 onValueChange = { sensPkg = it },
-                                label = "要加入禁区的包名",
+                                label = "包名",
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -1114,6 +1209,17 @@ class ShellActivity : ComponentActivity() {
         }
     }
 
+    private fun glowPrefOn(): Boolean =
+        getSharedPreferences("island_state", MODE_PRIVATE).getBoolean("glow_enabled", false)
+
+    private fun toggleGlowFromShell() {
+        val i = Intent().setClassName(
+            packageName, "com.wangzan101.mika.ui.IslandService",
+        ).setAction("com.an.tartop.island.TOGGLE_GLOW")
+        runCatching { startForegroundService(i) }
+        refresh()
+    }
+
     // ---------------- 设置页 ----------------
 
     @Composable
@@ -1127,7 +1233,15 @@ class ShellActivity : ComponentActivity() {
                         checked = s?.channelEnabled == true,
                         onCheckedChange = { v -> setChannelEnabled(v) },
                         title = "启用无电脑通道",
-                        summary = "关掉后尾网连接与守护进程自举都会停，重启手机也不自启",
+                        summary = "关闭后尾网连接与守护进程自举停止，重启后不自启",
+                    )
+                    // 光圈入口（2026-12-15）：岛展开卡动作行上限三个，
+                    // 光圈开关在此另设入口，与岛上动作同一 TOGGLE_GLOW 路径。
+                    SwitchPreference(
+                        checked = glowPrefOn(),
+                        onCheckedChange = { toggleGlowFromShell() },
+                        title = "操作光圈",
+                        summary = "操作时在屏幕边缘显示光圈，岛上也能开关",
                     )
                 }
             }
@@ -1156,15 +1270,15 @@ class ShellActivity : ComponentActivity() {
                         RowDivider()
                         GuideRow(
                             title = "通知",
-                            summary = if (s?.notifGranted == true) "已允许" else "未允许——岛与配对码输入靠它，缺了岛不露脸",
+                            summary = if (s?.notifGranted == true) "已允许" else "未允许——岛与配对码输入需要通知权限",
                             ok = s?.notifGranted == true,
                             button = "去允许",
-                            onClick = { notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
+                            onClick = { requestNotifOrSettings() },
                         )
                         RowDivider()
                         GuideRow(
                             title = "悬浮窗",
-                            summary = if (s?.overlayGranted == true) "已允许" else "未允许——光圈与小窗预览靠它",
+                            summary = if (s?.overlayGranted == true) "已允许" else "未允许——光圈与小窗需要悬浮窗权限",
                             ok = s?.overlayGranted == true,
                             button = "去允许",
                             onClick = { openOverlaySettings() },
@@ -1172,7 +1286,7 @@ class ShellActivity : ComponentActivity() {
                         RowDivider()
                         GuideRow(
                             title = "无障碍",
-                            summary = if (s?.a11yEnabled == true) "已开启" else "未开启——读界面靠它",
+                            summary = if (s?.a11yEnabled == true) "已开启" else "未开启——读取界面需要无障碍权限",
                             ok = s?.a11yEnabled == true,
                             button = "去开启",
                             onClick = { openSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS) },
@@ -1181,10 +1295,10 @@ class ShellActivity : ComponentActivity() {
                         GuideRow(
                             title = "无线调试自授权",
                             summary = when {
-                                s?.secureSettingsGranted == true && s.wirelessDebuggingOn -> "已拿到自授权，无线调试已开启"
-                                s?.secureSettingsGranted == true -> "已拿到自授权，重启后可自己打开无线调试"
-                                s?.wirelessDebuggingOn == true -> "无线调试已开，自授权将在首次自举成功后自动拿到"
-                                else -> "未拿到——先去开发者选项开一次无线调试完成首次自举"
+                                s?.secureSettingsGranted == true && s.wirelessDebuggingOn -> "自授权已获取，无线调试已开启"
+                                s?.secureSettingsGranted == true -> "自授权已获取，重启后可自动打开无线调试"
+                                s?.wirelessDebuggingOn == true -> "无线调试已开启，自授权将在首次自举成功后获取"
+                                else -> "未获取——请在开发者选项中开启无线调试，完成首次自举"
                             },
                             ok = s?.secureSettingsGranted == true,
                             button = "去开启",
@@ -1197,7 +1311,7 @@ class ShellActivity : ComponentActivity() {
                     Column {
                         GuideRow(
                             title = "电池优化",
-                            summary = if (s?.batteryExempt == true) "已忽略优化" else "未忽略——系统可能杀掉通道",
+                            summary = if (s?.batteryExempt == true) "已忽略优化" else "未忽略——系统可能停止通道",
                             ok = s?.batteryExempt == true,
                             button = "去设置",
                             onClick = { requestBatteryExempt() },
@@ -1205,7 +1319,7 @@ class ShellActivity : ComponentActivity() {
                         RowDivider()
                         GuideRow(
                             title = "应用设置",
-                            summary = "自启动、后台运行等系统开关在这里（各品牌位置不同）",
+                            summary = "自启动、后台运行等系统开关（位置因品牌而异）",
                             ok = true,
                             button = "打开",
                             onClick = { openAppSettings() },
@@ -1216,11 +1330,11 @@ class ShellActivity : ComponentActivity() {
                 Card {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Text(
-                            text = "重启手机后：无线调试会被系统关掉，这是安卓的系统限制。" +
+                            text = "重启后系统会关闭无线调试。" +
                                 if (s?.secureSettingsGranted == true) {
-                                    "挞控已拿到自开无线调试的权限，重启后会自己打开并恢复通道，不用你管。"
+                                    "挞控已获得自动开启无线调试的权限，重启后会自动恢复通道。"
                                 } else {
-                                    "首次自举成功后挞控能自己重开无线调试；在此之前，重启后请到开发者选项里重开一次无线调试，通道会自动接上。"
+                                    "首次自举成功后，挞控可自动重开无线调试。此前重启后，请在开发者选项中手动开启一次，通道会自动连接。"
                                 },
                             fontSize = 14.sp,
                         )
@@ -1253,12 +1367,12 @@ class ShellActivity : ComponentActivity() {
                         RowDivider()
                         BasicComponent(
                             title = "通道",
-                            summary = "尾网直连手机命令口，不经公网中转；操控在虚拟屏上跑，不占你的主屏",
+                            summary = "尾网直连手机，不经公网中转；操控在虚拟屏运行，不占用主屏",
                         )
                         RowDivider()
                         BasicComponent(
                             title = "桌面图标",
-                            summary = "本页就是挞控的控制台。通道服务在后台独立运行，关掉本页不影响操控",
+                            summary = "本页是挞控控制台。通道服务在后台独立运行，关闭本页不影响操控",
                         )
                     }
                 }

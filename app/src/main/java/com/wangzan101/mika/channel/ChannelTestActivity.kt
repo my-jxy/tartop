@@ -18,6 +18,10 @@ import java.io.File
  *   action=revoke
  *   action=pair-notif   发无线调试配对码通知（RemoteInput）
  *   其余 start/stop/bootstrap/pair 同阶段 1/2。
+ *
+ * 导出面（评审修复 Chunk B-1）：Manifest 加 DUMP 权限门——adb shell 持有
+ * DUMP、验收照常；第三方应用拿不到 DUMP、发 Intent 被拒。exported=false
+ * 或签名权限都会连 adb shell 一并拒掉，故不用（取舍见 Manifest 注释）。
  */
 class ChannelTestActivity : Activity() {
 
@@ -108,7 +112,7 @@ class ChannelTestActivity : Activity() {
             ChannelConfig.setEnabled(this, true)
             TsnetService.start(this)
         }
-        btn("托管（推荐国内）·配对入网") {
+        btn("托管（国内推荐）·配对入网") {
             lastPairCode = ChannelAuth.openPairing(this, "control")
             val code = lastPairCode
             Thread {
@@ -122,11 +126,9 @@ class ChannelTestActivity : Activity() {
         btn("自填 ControlURL") { ChannelConfig.setMode(this, ChannelConfig.MODE_CUSTOM) }
         root.addView(TextView(this).apply {
             textSize = 13f
-            text = "托管通道的中继走 Tailscale 官方公共 DERP。两边能打洞直连时速度不受影响；" +
-                "打洞失败要绕中继时，官方中继在国内没有节点，可能会慢。\n" +
-                "嫌慢可以自建中继：准备一台有公网 IP 的服务器，部署 derper（开 443 和 UDP 3478、" +
-                "配好域名证书），再用自己的 headscale 把 derpMap 指向这台中继，" +
-                "挞控里选「自填 ControlURL」填你的 headscale 地址即可。"
+            text = "直连失败时会走 Tailscale 官方中继，国内没有节点，可能偏慢。\n" +
+                "可以自己部署 derper（需公网 IP 与域名证书，开放 443 与 UDP 3478），" +
+                "在自建 headscale 中配置 derpMap，再选「自填 ControlURL」填入地址。"
         })
         btn("暂停通道") { ChannelAuth.setPaused(this, true) }
         btn("恢复通道") { ChannelAuth.setPaused(this, false) }
@@ -145,12 +147,7 @@ class ChannelTestActivity : Activity() {
         statusTv.text = statusText(action)
     }
 
-    private fun a11yEnabled(): Boolean {
-        val enabled = Settings.Secure.getString(
-            contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        ) ?: return false
-        return enabled.contains(packageName)
-    }
+    private fun a11yEnabled(): Boolean = ChannelStatus.a11yEnabled(this)
 
     /** 官方控制面交互登录：tsnet 把登录链接打进 tsnet.log，状态页把它拎出来供扫码/点开。 */
     private fun loginUrlFromLog(): String {
@@ -171,7 +168,7 @@ class ChannelTestActivity : Activity() {
         toks.forEach { sb.appendLine("token id=${it.id} scope=${it.scope} label=${it.label}") }
         sb.appendLine("a11yEnabled=${a11yEnabled()}")
         if (!a11yEnabled()) {
-            sb.appendLine("引导：无障碍未开启——读树/截图需要它。点「打开无障碍设置」，找到挞控并开启。")
+            sb.appendLine("无障碍未开启——读取界面与截图需要此权限。点「打开无障碍设置」，找到挞控并开启。")
         }
         sb.appendLine("enabled=${ChannelConfig.isEnabled(this)}")
         sb.appendLine("serviceRunning=${TsnetService.running}")

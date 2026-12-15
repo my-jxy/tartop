@@ -3,6 +3,7 @@ package com.wangzan101.mika.channel
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -11,8 +12,11 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkRequest
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
+import com.wangzan101.mika.R
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -38,6 +42,7 @@ class TsnetService : Service() {
         private const val LTAG = "MikaChannel"
         private const val CHANNEL_ID = "tartop_channel"
         private const val NOTIF_ID = 9301
+
         private const val BIN_NAME = "libtartop_tsnet.so"
         private const val MAX_LOG_BYTES = 1_000_000L
 
@@ -46,6 +51,18 @@ class TsnetService : Service() {
         @Volatile var lastExitCode: Int? = null
         @Volatile var restartCount = 0
         @Volatile var lastStartMs = 0L
+
+        @Volatile private var instance: TsnetService? = null
+
+        // 清状态判据（评审修复 Chunk B-2）：带 authkey 连续失败达此次数、且
+        // NeedsLogin/NoState 持续达此时长才清 tsnet-state，计数持久化在 prefs
+        // 防进程重启清零误判。单次 Up 超时/网络切换杀子进程不清。
+        private const val CLEAR_FAIL_MIN_COUNT = 3
+        private const val CLEAR_FAIL_MIN_MS = 5 * 60_000L
+        private const val KEY_CLEAR_FAIL_COUNT = "clear_fail_count"
+        private const val KEY_CLEAR_FAIL_SINCE = "clear_fail_since_ms"
+        private const val KEY_CLEAR_FAIL_STATE = "clear_fail_state"
+        private const val KEY_CLEAR_FAIL_KEYHASH = "clear_fail_keyhash"
 
         fun start(ctx: Context, fromRecover: Boolean = false) {
             val i = Intent(ctx, TsnetService::class.java)
@@ -63,6 +80,26 @@ class TsnetService : Service() {
 
         fun stop(ctx: Context) {
             ctx.stopService(Intent(ctx, TsnetService::class.java))
+        }
+
+        /**
+         * 控制面切换的串行入口（评审修复 Chunk B-6）：壳直切此前 stopService 后
+         * 立即删状态+start，stop 是异步的、旧子进程可能回写复活旧状态。改走本入口：
+         * 服务运行中则置清状态标记并重启子进程，监督循环在子进程退出后清状态再以
+         * 新配置拉起（与配置 API 路径同机制）；服务未运行则无子进程写状态，可直接
+         * 删状态后启动。
+         */
+        fun requestRestart(ctx: Context, clearState: Boolean, reason: String) {
+            val svc = instance
+            if (svc != null && running) {
+                if (clearState) svc.pendingStateClear = true
+                svc.restartChild(reason)
+            } else {
+                if (clearState) {
+                    File(File(ctx.filesDir, "channel"), "tsnet-state").deleteRecursively()
+                }
+                start(ctx)
+            }
         }
 
         /** 配对码通知（壳与服务共用）：码只在手机端显示。 */
@@ -87,11 +124,17 @@ class TsnetService : Service() {
     @Volatile private var child: Process? = null
     @Volatile private var serviceStartMs = 0L
     @Volatile private var pendingStateClear = false
+    // 本轮子进程是否被我们主动杀掉（网络切换/排队重启/看门狗僵死）：这类退出
+    // 不计入清状态失败连串（Chunk B-2）。
+    @Volatile private var childKilledByUs = false
+    @Volatile private var restartQueued = false
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         startForegroundWithNotif()
         ChannelConfig.writeEnabledFlag(this)
         running = true
@@ -108,6 +151,7 @@ class TsnetService : Service() {
 
     override fun onDestroy() {
         stopFlag.set(true)
+        if (instance == this) instance = null
         unregisterNetworkCallback()
         child?.destroy()
         worker?.interrupt()
@@ -178,7 +222,8 @@ class TsnetService : Service() {
             if (pendingStateClear) {
                 File(channelDir(), "tsnet-state").deleteRecursively()
                 pendingStateClear = false
-                appendLog("tsnet state cleared for control-plane switch")
+                resetClearStreak()
+                appendLog("tsnet state cleared (control-plane switch or clear criteria met)")
             }
             val stateDir = File(channelDir(), "tsnet-state").apply { mkdirs() }
             val pb = ProcessBuilder(bin.absolutePath)
@@ -203,6 +248,7 @@ class TsnetService : Service() {
             }
             val authKeyAtStart = ChannelConfig.authKey(this@TsnetService)
             val sawRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+            childKilledByUs = false
             try {
                 val p = pb.start()
                 child = p
@@ -230,9 +276,17 @@ class TsnetService : Service() {
                             }
                             if (backend == "Running") {
                                 sawRunning.set(true)
+                                resetClearStreak()
                                 if (authKeyAtStart.isNotEmpty()) {
-                                    ChannelConfig.save(this@TsnetService, null, "", null)
-                                    appendLog("tsnet Running; one-time authkey cleared")
+                                    // 清钥匙前核对未被新写入替换（Chunk B-7）：
+                                    // 配置切换可能已写入新钥匙，无条件清会误删。
+                                    val cleared = ChannelConfig.clearAuthKeyIfCurrent(
+                                        this@TsnetService, authKeyAtStart
+                                    )
+                                    appendLog(
+                                        if (cleared) "tsnet Running; one-time authkey cleared"
+                                        else "tsnet Running; authkey already replaced, keeping new key"
+                                    )
                                 }
                             }
                         }
@@ -240,6 +294,7 @@ class TsnetService : Service() {
                         if (sawFresh && p.isAlive && age > 60_000) {
                             appendLog("tsnet child stale (status age ${age}ms), killing for restart")
                             Log.w(LTAG, "tsnet child stale, killing")
+                            childKilledByUs = true
                             p.destroy()
                             break
                         }
@@ -255,13 +310,12 @@ class TsnetService : Service() {
                 childAlive = false
                 appendLog("tsnet child exited code=$code")
                 Log.w(LTAG, "tsnet child exited code=$code")
-                // 状态残留卡死修复（阶段四 4.5）：带 authkey 启动却始终没到
-                // Running（残留状态使 authkey 被忽略、卡 NeedsLogin/NoState）时，
-                // 下次拉起前清 tsnet-state 用同一把钥匙重新注册。
-                if (authKeyAtStart.isNotEmpty() && !sawRunning.get() && !stopFlag.get()) {
-                    pendingStateClear = true
-                    appendLog("authkey start never reached Running; will clear tsnet state and retry")
-                }
+                // 状态残留卡死修复（阶段四 4.5，判据经评审收紧 Chunk B-2）：
+                // 带 authkey 启动却始终没到 Running 时不再单次就清状态——
+                // 单次 Up 超时、网络切换杀子进程都会误删节点身份。改走
+                // evaluateStateClear：连续失败达次数且 NeedsLogin/NoState
+                // 持续达时长才清。
+                evaluateStateClear(authKeyAtStart, sawRunning.get())
             } catch (e: Exception) {
                 childAlive = false
                 appendLog("tsnet child start failed: ${e.message}")
@@ -274,6 +328,91 @@ class TsnetService : Service() {
             // 退避重置：上次运行稳定超过 5 分钟才崩的，退避回到起点，避免一次抖动后长期慢恢复
             backoffMs = if (System.currentTimeMillis() - lastStartMs > 5 * 60_000L) 2_000L
             else minOf(backoffMs * 2, 30_000L)
+        }
+    }
+
+    // ---- 清状态判据（评审修复 Chunk B-2） ----
+
+    private fun resetClearStreak() {
+        try {
+            ChannelConfig.prefs(this).edit()
+                .remove(KEY_CLEAR_FAIL_COUNT)
+                .remove(KEY_CLEAR_FAIL_SINCE)
+                .remove(KEY_CLEAR_FAIL_STATE)
+                .remove(KEY_CLEAR_FAIL_KEYHASH)
+                .commit()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun authKeyHash(key: String): String = try {
+        val d = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(key.toByteArray(Charsets.UTF_8))
+        d.joinToString("") { "%02x".format(it) }.take(16)
+    } catch (_: Exception) {
+        ""
+    }
+
+    /**
+     * 子进程退出后评估是否清 tsnet-state：仅当带 authkey 启动、未到 Running、
+     * 且本轮新鲜 status.json 明确为 NeedsLogin/NoState 时计一次失败；
+     * 连续 [CLEAR_FAIL_MIN_COUNT] 次且该状态持续 [CLEAR_FAIL_MIN_MS] 才置
+     * pendingStateClear。计数与起始时间持久化在 prefs，进程重启不清零；
+     * 钥匙更换（哈希变化）重新起算；到 Running 即清零；我们主动杀子进程
+     * （网络切换/排队重启/看门狗僵死）的退出不计数也不清零连串。
+     */
+    private fun evaluateStateClear(authKeyAtStart: String, sawRunning: Boolean) {
+        if (sawRunning) {
+            resetClearStreak()
+            return
+        }
+        if (stopFlag.get()) return
+        if (authKeyAtStart.isEmpty()) return // 交互登录等 NeedsLogin 是预期，不自动清
+        if (childKilledByUs) {
+            appendLog("child exit was self-inflicted (network/watchdog restart); not counting toward state-clear streak")
+            return
+        }
+        val stFile = File(channelDir(), "status.json")
+        val fresh = stFile.exists() && stFile.lastModified() > lastStartMs
+        val backend = if (fresh) {
+            try {
+                JSONObject(stFile.readText()).optString("backend_state", "")
+            } catch (_: Exception) {
+                ""
+            }
+        } else {
+            ""
+        }
+        if (backend != "NeedsLogin" && backend != "NoState") {
+            appendLog(
+                "authkey start did not reach Running but backend='$backend' fresh=$fresh; " +
+                    "not counting toward state clear"
+            )
+            return
+        }
+        val p = ChannelConfig.prefs(this)
+        val now = System.currentTimeMillis()
+        val hash = authKeyHash(authKeyAtStart)
+        var count = p.getInt(KEY_CLEAR_FAIL_COUNT, 0)
+        var since = p.getLong(KEY_CLEAR_FAIL_SINCE, 0L)
+        if (p.getString(KEY_CLEAR_FAIL_KEYHASH, "") != hash || since == 0L) {
+            count = 0
+            since = now
+        }
+        count += 1
+        p.edit()
+            .putInt(KEY_CLEAR_FAIL_COUNT, count)
+            .putLong(KEY_CLEAR_FAIL_SINCE, since)
+            .putString(KEY_CLEAR_FAIL_STATE, backend)
+            .putString(KEY_CLEAR_FAIL_KEYHASH, hash)
+            .commit()
+        appendLog("authkey start stuck $backend: fail streak $count, ${(now - since) / 1000}s")
+        if (count >= CLEAR_FAIL_MIN_COUNT && now - since >= CLEAR_FAIL_MIN_MS) {
+            pendingStateClear = true
+            appendLog(
+                "state-clear criteria met ($count failures, $backend for >=${CLEAR_FAIL_MIN_MS / 1000}s); " +
+                    "will clear tsnet state and retry"
+            )
         }
     }
 
@@ -396,6 +535,16 @@ class TsnetService : Service() {
             ok = false
             detail = "apply failed: ${e.message}"
         }
+        // 重启守卫诚实 ack（评审修复 Chunk B-7）：服务启动 10 秒守卫内 restart
+        // 会被排队而非立即执行，ack 须明说 deferred，不许报 applied 却没重启。
+        var restartDeferred = false
+        if (ok && pendingRestart != null && child != null) {
+            val guardRemainMs = 10_000L - (System.currentTimeMillis() - serviceStartMs)
+            if (guardRemainMs > 1_500L) {
+                restartDeferred = true
+                detail += " (restart queued behind service-start guard, applies within ~${guardRemainMs / 1000}s)"
+            }
+        }
         appendLog("config request $action ok=$ok $detail")
         writeJsonAtomic(
             File(channelDir(), "config-ack.json"),
@@ -405,6 +554,7 @@ class TsnetService : Service() {
                 .put("action", action)
                 .put("ok", ok)
                 .put("detail", detail)
+                .put("restart_deferred", restartDeferred)
                 .put("mode", ChannelConfig.mode(this)),
         )
         writeAppState()
@@ -494,15 +644,41 @@ class TsnetService : Service() {
     }
 
     /**
-     * 网络变化后重启子进程:接口快照内容不变时(如同 IP 断网重连)tsnet 的 netmon
-     * 看不到变化、UDP 绑定可能僵死;重启子进程强制重新绑定与 DERP 归巢。
-     * 看门狗会在子进程退出后自动重拉。服务刚启动 10 秒内不重启,免与首启抢跑。
+     * 重启子进程（网络变化/配置切换共用）：接口快照内容不变时（如同 IP 断网重连）
+     * tsnet 的 netmon 看不到变化、UDP 绑定可能僵死，重启强制重新绑定与 DERP 归巢；
+     * 配置切换靠重启让子进程以新环境拉起。看门狗会在子进程退出后自动重拉。
+     *
+     * 服务刚启动 10 秒守卫（评审修复 Chunk B-7）：守卫内不再静默吞掉重启——
+     * 排队到守卫到期再 destroy（去重，只排一份），调用方据返回值/ack 的
+     * restart_deferred 知道是排队而非已执行。无子进程时返回 false：
+     * 监督循环下次拉起本就现读配置，无需重启。
+     * 返回 true=已立即 destroy；false=已排队或无子进程。
      */
-    private fun restartChild(reason: String) {
-        val p = child ?: return
-        if (System.currentTimeMillis() - serviceStartMs < 10_000) return
-        appendLog("network change ($reason): restarting tsnet child")
+    private fun restartChild(reason: String): Boolean {
+        val p = child ?: return false
+        val elapsed = System.currentTimeMillis() - serviceStartMs
+        if (elapsed < 10_000L) {
+            if (!restartQueued) {
+                restartQueued = true
+                val delay = 10_000L - elapsed + 100L
+                appendLog("restart queued ($reason): service-start guard ${elapsed}ms <10s, destroy in ${delay}ms")
+                mainHandler.postDelayed({
+                    restartQueued = false
+                    if (!stopFlag.get()) {
+                        appendLog("queued restart firing ($reason)")
+                        childKilledByUs = true
+                        child?.destroy()
+                    }
+                }, delay)
+            } else {
+                appendLog("restart already queued ($reason)")
+            }
+            return false
+        }
+        appendLog("restarting tsnet child ($reason)")
+        childKilledByUs = true
         p.destroy()
+        return true
     }
 
     private fun unregisterNetworkCallback() {

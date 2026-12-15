@@ -54,6 +54,7 @@ object MikaCtl {
     private lateinit var service: ShellService
     private val displays = LinkedHashMap<Int, AgentDisplay>()
     private val logFile = File(BASE, "daemon.log")
+    private const val LOG_MAX_BYTES = 2L * 1024 * 1024
     private val pidFile = File(BASE, "daemon.pid")
     private val statusFile = File(BASE, "status.json")
 
@@ -86,6 +87,11 @@ object MikaCtl {
     private val lastJpegKey = HashMap<Int, String>()
     private val lastJpegMeta = HashMap<Int, JSONObject>()
     private const val TREE_WAIT_MS = 10_000L
+    // 主屏 raw 抓帧总长上限(宽高上限 10000 的帧约 400MB,给 128MB 足够真实屏):
+    // 超限说明输出失控,杀进程回退 PNG 路径,不拿无界缓冲换 OOM。
+    private const val RAW_CAPTURE_MAX_BYTES = 128 * 1024 * 1024
+    // 配方内一切等待的钳制上限(与 waitfor 命令同口径):配方写再大的 timeoutMs/postMs 也只等这么久。
+    private const val RECIPE_WAIT_MAX_MS = 300_000L
     @Volatile private var previewRunning = true
     @Volatile private var previewFinalClosed = false
     @Volatile private var appPackage: String? = null
@@ -240,7 +246,9 @@ object MikaCtl {
             val resp = try {
                 execute(line, id)
             } catch (t: Throwable) {
-                Log.e(TAG, "command failed: $line", t)
+                // 日志只记命令名与长度:参数里有 type 的输入文本等敏感内容,
+                // 全文进 logcat/daemon.log 会落盘泄露;细节只回给发命令的一方(resp)。
+                Log.e(TAG, "command failed: cmd=${line.substringBefore(' ')} len=${line.length} err=${t.javaClass.simpleName}")
                 errorJson(t.javaClass.simpleName + ": " + (t.message ?: ""))
             }
             writeResp(id, resp)
@@ -269,7 +277,23 @@ object MikaCtl {
     private fun writeBytesAtomic(target: File, bytes: ByteArray, tmpTag: String) {
         val tmp = File(target.parentFile, target.name + ".$tmpTag.tmp")
         tmp.writeBytes(bytes)
-        tmp.renameTo(target)
+        // 改名失败时旧文件还在原地,调用方会把旧内容当新结果:删掉目标再改一次,
+        // 仍失败就记日志(截图路径另有长度复核兜底,不会把旧图报成功)。
+        if (!tmp.renameTo(target)) {
+            runCatching { target.delete() }
+            if (!tmp.renameTo(target)) log("atomic write rename failed: ${target.name}")
+        }
+    }
+
+    /** 把文件收紧为属主独占读写(0600 等价):含敏感内容的文件落盘后调用。 */
+    private fun restrictToOwner(f: File) {
+        runCatching {
+            f.setReadable(false, false)
+            f.setWritable(false, false)
+            f.setExecutable(false, false)
+            f.setReadable(true, true)
+            f.setWritable(true, true)
+        }
     }
 
     private fun writeTextAtomic(target: File, text: String, tmpTag: String) =
@@ -459,9 +483,26 @@ object MikaCtl {
         }
     }
 
+    private val logLock = Object()
+
+    /**
+     * 守护进程日志:daemon.log 超过 2MB 轮转一份(daemon.log.1/.2,共留 3 份),
+     * 防常驻进程把 /data/local/tmp 写满。轮转与追加同锁,多线程(轮询/预览)不交错。
+     */
     private fun log(msg: String) {
         Log.i(TAG, msg)
-        runCatching { logFile.appendText("${System.currentTimeMillis()} $msg\n") }
+        synchronized(logLock) {
+            runCatching {
+                if (logFile.length() > LOG_MAX_BYTES) {
+                    val bak2 = File(BASE, "daemon.log.2")
+                    val bak1 = File(BASE, "daemon.log.1")
+                    runCatching { bak2.delete() }
+                    runCatching { bak1.renameTo(bak2) }
+                    runCatching { logFile.renameTo(bak1) }
+                }
+                logFile.appendText("${System.currentTimeMillis()} $msg\n")
+            }
+        }
     }
 
     // ---------- 岛自动联动(2026-12-10 app 侧固定,不再靠人工调 island.sh) ----------
@@ -562,7 +603,7 @@ object MikaCtl {
     }
 
     /**
-     * 小岛短标顶替脉冲(2026-12-10 定版「动作顶替语义」分时复用):
+     * 小岛短标顶替脉冲(2026-12-10 小柠檬定版「动作顶替语义」分时复用):
      * 动作开始发一次(final=false,岛侧点亮短标、执行期靠 30 秒安全窗常驻),
      * 动作结束再发一次(final=true,岛侧自此进入约 2.5 秒安静期后切回语义,
      * 且短标总可见时长不短于约 1.2 秒——时长参数集中在 IslandService 的
@@ -903,6 +944,7 @@ object MikaCtl {
                 val width = tokens.getOrNull(1)?.toIntOrNull() ?: w
                 val height = tokens.getOrNull(2)?.toIntOrNull() ?: h
                 val density = tokens.getOrNull(3)?.toIntOrNull() ?: dpi
+                displaySizeError(width, height, density)?.let { return errorJson(it) }
                 val ad = AgentDisplay(service, width, height, density, service.displayManager)
                 synchronized(displays) { displays[ad.displayId] = ad }
                 writeStatus()
@@ -943,10 +985,7 @@ object MikaCtl {
                 val x1 = arg(2).toInt(); val y1 = arg(3).toInt()
                 val x2 = arg(4).toInt(); val y2 = arg(5).toInt()
                 val dur = tokens.getOrNull(6)?.toLongOrNull() ?: 300L
-                val steps = maxOf(2, (dur / 16).toInt())
-                val xs = IntArray(steps + 1) { x1 + (x2 - x1) * it / steps }
-                val ys = IntArray(steps + 1) { y1 + (y2 - y1) * it / steps }
-                val ts = LongArray(steps + 1) { dur * it / steps }
+                val (xs, ys, ts) = strokeArrays(x1, y1, x2, y2, dur)
                 val done = service.injectStroke(id, xs, ys, ts)
                 okJson("displayId" to id, "injected" to done)
             }
@@ -1015,6 +1054,38 @@ object MikaCtl {
         else -> "error"
     }
 
+    /**
+     * swipe 的点列:时长先钳到注入层上限再算点数。旧实现按未钳制的 dur 直接
+     * 分配 IntArray(dur/16),dur 写大即巨额分配 OOM 崩守护进程;钳制后点数
+     * 至多 STROKE_MAX_POINTS,注入层(sendStroke)的上限校验也不会再拒。
+     */
+    private fun strokeArrays(x1: Int, y1: Int, x2: Int, y2: Int, durMs: Long): Triple<IntArray, IntArray, LongArray> {
+        val dur = durMs.coerceIn(0L, ShellService.STROKE_MAX_MS)
+        val steps = (dur / 16).toInt().coerceIn(2, ShellService.STROKE_MAX_POINTS - 1)
+        val xs = IntArray(steps + 1) { x1 + (x2 - x1) * it / steps }
+        val ys = IntArray(steps + 1) { y1 + (y2 - y1) * it / steps }
+        val ts = LongArray(steps + 1) { dur * it / steps }
+        return Triple(xs, ys, ts)
+    }
+
+    /**
+     * 虚拟屏尺寸校验:宽高须为正、单边不超过主屏长边的两倍(至少 4096)、
+     * 总像素不超过 16MP、密度在 72..960。超限直接报错,不把巨额尺寸递给
+     * ImageReader/建屏去分配缓冲。不合规返回错误文案,合规为 null。
+     */
+    private fun displaySizeError(width: Int, height: Int, density: Int): String? {
+        val (mw, mh, _) = defaultSize()
+        val sideCap = maxOf(maxOf(mw, mh) * 2, 4096)
+        if (width !in 1..sideCap || height !in 1..sideCap) {
+            return "display size out of range: ${width}x$height (max side $sideCap)"
+        }
+        if (width.toLong() * height.toLong() > 16_777_216L) {
+            return "display size out of range: ${width}x$height (max 16MP)"
+        }
+        if (density !in 72..960) return "display density out of range: $density"
+        return null
+    }
+
     /** 主屏真实尺寸与密度作默认虚拟屏参数;读不到退回 1080x2400@420。 */
     private fun defaultSize(): Triple<Int, Int, Int> {
         val main = runCatching { service.displayManager.getDisplay(0) }.getOrNull()
@@ -1068,33 +1139,146 @@ object MikaCtl {
     }
 
     /**
-     * 输入文字:纯可打印 ASCII 走按键事件直输(injectAsciiText,只认本屏最前面的任务);
-     * 其余(中文等)或直输没全送达时,走 Mika 自身用的剪贴板 + Ctrl+V 路线,
-     * 粘完延后还原用户剪贴板(见 scheduleClipRestore)。
+     * 输入文字:纯可打印 ASCII 走按键事件逐字直输(sendAsciiTextCounted,只认本屏
+     * 最前面的任务);其余(中文等)走剪贴板 + Ctrl+V,直输中途失败时只补粘
+     * 未输入的后半段,不整段重粘。粘完延后还原用户剪贴板(见 scheduleClipRestore)。
      */
+    /**
+     * 经无障碍桥对焦点输入节点做动作(pasteFocused/setTextFocused/focusedText),
+     * 返回桥结果 JSON;桥不可用/超时返回 null。结果含 text_after 落地证据。
+     */
+    private fun bridgeInputAction(displayId: Int, action: String, text: String? = null, replace: Boolean = false): JSONObject? {
+        val pkg = appPackage ?: return null
+        val bridge = File("/sdcard/Android/data/$pkg/files/bridge")
+        val status = runCatching { JSONObject(File(bridge, "a11y-status.json").readText()) }.getOrNull()
+        if (status == null || !status.optBoolean("enabled")) return null
+        val requestId = "${System.currentTimeMillis()}-${Process.myPid()}-${++treeSeq}"
+        val req = JSONObject()
+            .put("requestId", requestId)
+            .put("displayId", displayId)
+            .put("requestedAtMs", System.currentTimeMillis())
+            .put("action", action)
+        if (text != null) req.put("text", text)
+        if (replace) req.put("replace", true)
+        runCatching {
+            bridge.mkdirs()
+            val reqFile = File(bridge, "tree-request.json")
+            writeTextAtomic(reqFile, req.toString(), "tree")
+            reqFile.setReadable(true, false)
+            reqFile.setWritable(true, false)
+        }.onFailure { return null }
+        val resultFile = File(bridge, "tree-$displayId.json")
+        val deadline = System.currentTimeMillis() + 4000
+        while (System.currentTimeMillis() < deadline) {
+            val raw = runCatching { resultFile.readText() }.getOrNull()
+            if (raw != null && raw.contains(requestId)) {
+                val json = runCatching { JSONObject(raw) }.getOrNull()
+                if (json != null && json.optString("request_id") == requestId) return json
+            }
+            Thread.sleep(15)
+        }
+        log("bridge input action timeout: action=$action displayId=$displayId")
+        return null
+    }
+
+    /** 落地判定:焦点框文本包含期望文本;密码框文本不可读时以动作 ok 为准,不做文本判定。 */
+    private fun inputLanded(result: JSONObject?, expected: String): Boolean {
+        if (result == null) return false
+        if (result.optBoolean("is_password")) return result.optBoolean("ok")
+        val after = result.optString("text_after", "")
+        return after.contains(expected)
+    }
+
     private fun typeText(displayId: Int, base64: String): String {
         requireDisplay(displayId)
         val text = String(Base64.decode(base64, Base64.DEFAULT), Charsets.UTF_8)
         val taskId = service.topTaskId(displayId)
         val pkg = if (taskId >= 0) service.packageOfTask(taskId) else null
-        if (text.all { it.code in 0x20..0x7E } && taskId >= 0 && pkg != null) {
-            val code = service.injectAsciiText(displayId, taskId, pkg, text)
-            if (code == 1) return okJson("displayId" to displayId, "method" to "keys", "code" to code, "chars" to text.length)
-            log("injectAsciiText code=$code, falling back to paste")
+        // 焦点先行:没有焦点输入框时按键与粘贴全打空(2026-12-15 作用域
+        // 搜索框实证:点按没拿到焦点,keys 报投递成功但文字没落地)。
+        // 桥能确认无焦点时先经无障碍给可编辑节点上焦点再输入。
+        val focusCheck = bridgeInputAction(displayId, "focusedText")
+        if (focusCheck != null && focusCheck.optString("code") == "no_focused_input") {
+            val focused = bridgeInputAction(displayId, "focusEditable")
+            log("type: focusEditable ok=${focused?.optBoolean("ok")} result=${focused?.toString()?.take(300)}")
+            if (focused != null && !focused.optBoolean("ok")) {
+                // 无障碍 FOCUS/CLICK 没把焦点注册上时(SearchView 实测),
+                // 按可编辑节点坐标真点一次,输入焦点走触摸路落地
+                val b = focused.optJSONArray("bounds")
+                if (b != null && b.length() == 4) {
+                    val cx = (b.optInt(0) + b.optInt(2)) / 2
+                    val cy = (b.optInt(1) + b.optInt(3)) / 2
+                    val tapped = service.injectTap(displayId, cx, cy)
+                    log("type: focus tap fallback at $cx,$cy ok=$tapped")
+                    Thread.sleep(450)
+                }
+            }
         }
-        // setClipText 返回前已回读校验剪贴板确实换成待粘文本,粘前只需小等;
-        // 粘后短等落地即可返回,350ms 的还原等待移出命令(见 scheduleClipRestore)。
-        // 还原到期时刻在 set 成功后先锚一次、粘后再锚一次:连续粘贴时上一笔的
-        // 还原线程可能正卡在本次 set 与粘之间醒来,先锚住它才不会在目标 App
-        // 读剪贴板之前把内容换回原样(真机实测第二笔粘贴因此丢失)。
-        val set = service.setClipText(text)
-        if (set != 0) return errorJson("setClipText failed: $set")
-        scheduleClipRestore()
-        Thread.sleep(30)
+        // ASCII 直输按已投递字数增量补粘:直输中途失败时前缀已经进框,
+        // 整段重粘会把前缀打两遍;只粘未输入的后半段。typed=0 时粘整段。
+        var pasteText = text
+        var replaceAll = false
+        if (text.all { it.code in 0x20..0x7E } && taskId >= 0 && pkg != null) {
+            val typed = service.sendAsciiTextCounted(displayId, taskId, pkg, text)
+            if (typed == text.length) {
+                // 投递≠落地:焦点丢了时按键全打空。回读焦点框确认,没落地
+                // 就整段走下面的粘贴/设文本路(此时框里没有这段文本,不会重复)。
+                val check = bridgeInputAction(displayId, "focusedText")
+                if (check == null || inputLanded(check, text)) {
+                    return okJson("displayId" to displayId, "method" to "keys", "code" to AsciiTextKeys.DISPATCHED, "chars" to text.length)
+                }
+                log("ascii keys dispatched but not landed, falling back to paste/setText")
+                replaceAll = true
+            }
+            if (typed > 0) pasteText = text.substring(typed)
+            log("ascii keys typed $typed/${text.length}, pasting remaining ${pasteText.length}")
+        }
+        // 非 ASCII(中文等)与 ASCII 补粘:剪贴板置好后依次试无障碍粘贴、
+        // 无障碍设文本、Ctrl+V,每步回读焦点框文本确认落地才算成功。
+        // 旧版只做 Ctrl+V 且不验落地:Compose 搜索框不吃 Ctrl+V 时静默
+        // 失败,调用方还以为打进去了(2026-12-15 作用域搜索实证)。
+        // setClipText 返回前已回读校验剪贴板确实换成待粘文本;
+        // 还原到期时刻在 set 成功后先锚一次、落地后再锚一次:连续粘贴时
+        // 上一笔的还原线程可能正卡在本次 set 与粘之间醒来,先锚住它才
+        // 不会在目标 App 读剪贴板之前把内容换回原样(真机实测第二笔
+        // 粘贴因此丢失)。无障碍粘贴在 performAction 内同步读剪贴板,
+        // 落地确认后再还原是安全的。
+        // 顺序:先无障碍设文本(不依赖剪贴板,模拟器剪贴板授权失败时
+        // 旧顺序会在 setClipText 处硬失败,2026-12-15 模拟器实证),
+        // 再剪贴板粘贴,最后 Ctrl+V。
+        // ASCII 直输丢字时框里留残字:整段替换而非追加,免得叠成 rmetrimet
+        val setText = bridgeInputAction(displayId, "setTextFocused", pasteText, replace = replaceAll)
+        if (inputLanded(setText, pasteText)) {
+            return okJson("displayId" to displayId, "method" to "a11y_settext", "chars" to text.length)
+        }
+        val set = service.setClipText(pasteText)
+        if (set == 0) {
+            scheduleClipRestore()
+            Thread.sleep(30)
+            if (!replaceAll) {
+                val pasted = bridgeInputAction(displayId, "pasteFocused")
+                if (inputLanded(pasted, pasteText)) {
+                    scheduleClipRestore()
+                    return okJson("displayId" to displayId, "method" to "a11y_paste", "chars" to text.length)
+                }
+            }
+        } else {
+            log("setClipText failed: $set, paste paths unavailable")
+            return errorJson("type failed: text not landed in focused field")
+        }
         val paste = service.injectCtrlKey(displayId, KeyEvent.KEYCODE_V)
-        Thread.sleep(80)
+        Thread.sleep(150)
+        val check = bridgeInputAction(displayId, "focusedText")
         scheduleClipRestore()
-        return okJson("displayId" to displayId, "method" to "paste", "code" to paste, "chars" to text.length)
+        if (check == null) {
+            // 桥不可用时无法验落地,退回旧口径报投递结果,不假装验过
+            return okJson("displayId" to displayId, "method" to "paste_unverified", "code" to paste, "chars" to text.length)
+        }
+        if (inputLanded(check, pasteText)) {
+            return okJson("displayId" to displayId, "method" to "paste", "code" to paste, "chars" to text.length)
+        }
+        log("type failed: text not landed displayId=$displayId chars=${text.length} focusedLen=${check.optString("text_after", "").length}")
+        return errorJson("type failed: text not landed in focused field")
     }
 
     /**
@@ -1307,8 +1491,11 @@ object MikaCtl {
      * 的较小者,轮间歇 [WAITFOR_POLL_MS]。
      */
     private fun waitForTexts(displayId: Int, targets: List<String>, timeoutMs: Long): WaitOutcome {
+        // 一切等待在此钳制:配方 timeoutMs 写再大也只等 RECIPE_WAIT_MAX_MS,
+        // 防坏配方把守护进程轮询线程无限期占住(waitfor 命令本就同口径)。
+        val timeout = timeoutMs.coerceIn(0L, RECIPE_WAIT_MAX_MS)
         val start = System.currentTimeMillis()
-        val deadline = start + timeoutMs
+        val deadline = start + timeout
         var rounds = 0
         var lastErr: String? = null
         while (true) {
@@ -1406,8 +1593,17 @@ object MikaCtl {
                     .put("durationMs", System.currentTimeMillis() - recordStartedAtMs)
                     .put("events", recordEvents)
                 val out = File(BASE, "record-draft.json")
-                writeTextAtomic(out, draft.toString(), "rec")
-                runCatching { out.setReadable(true, false) }
+                // 草稿含输入文本(textB64):落盘即收紧为属主独占(0600 等价),
+                // 不再全局可读。电脑侧拉取走 shell/root 通道,属主读不受影响;
+                // 先收 tmp 权限再改名,避免改名前的短暂全局可读窗口。
+                val tmp = File(BASE, "record-draft.json.rec.tmp")
+                tmp.writeText(draft.toString())
+                restrictToOwner(tmp)
+                if (!tmp.renameTo(out)) {
+                    runCatching { out.delete() }
+                    tmp.renameTo(out)
+                }
+                restrictToOwner(out)
                 log("record stop: ${recordEvents.length()} events -> ${out.absolutePath}")
                 okJson(
                     "recording" to false, "events" to recordEvents.length(),
@@ -1454,10 +1650,14 @@ object MikaCtl {
                     .put("durationMs", t.getOrNull(6)?.toLongOrNull() ?: 300L)
             }
             "type" -> {
-                ev.put("displayId", intAt(1) ?: -1).put("textB64", t.getOrNull(2) ?: "")
-                runCatching {
-                    String(Base64.decode(t.getOrNull(2) ?: "", Base64.DEFAULT), Charsets.UTF_8)
-                }.getOrNull()?.let { ev.put("text", it) }
+                // 草稿只留一份文本载体(textB64)加字数,不再另存解码后的明文 text:
+                // 电脑侧转正式配方时解 textB64 即可,明文字段只是多一份泄露面。
+                val b64 = t.getOrNull(2) ?: ""
+                ev.put("displayId", intAt(1) ?: -1).put("textB64", b64)
+                val len = runCatching {
+                    String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8).length
+                }.getOrNull()
+                if (len != null) ev.put("textLen", len)
             }
             "key" -> ev.put("displayId", intAt(1) ?: -1).put("key", t.getOrNull(2) ?: "")
             "close" -> ev.put("displayId", intAt(1) ?: -1)
@@ -1495,6 +1695,8 @@ object MikaCtl {
         val id = tokens.getOrNull(1)?.toIntOrNull() ?: return errorJson("bad displayId")
         if (id == 0) {
             val tmp = File(BASE, "main-cap-full.png")
+            // 先删旧 tmp 再跑:screencap 失败时不产文件,残留旧图会被当成本次结果。
+            runCatching { tmp.delete() }
             val proc = runCatching {
                 Runtime.getRuntime().exec(arrayOf("/system/bin/screencap", "-p", tmp.absolutePath))
             }.getOrElse { return errorJson("screencap exec failed: ${it.message}") }
@@ -1502,13 +1704,20 @@ object MikaCtl {
                 .getOrDefault(false)
             if (!done) {
                 runCatching { proc.destroyForcibly() }
+                runCatching { tmp.delete() }
                 return errorJson("screencap timeout")
+            }
+            if (runCatching { proc.exitValue() }.getOrDefault(-1) != 0) {
+                runCatching { tmp.delete() }
+                return errorJson("screencap failed")
             }
             if (!tmp.isFile || tmp.length() == 0L) return errorJson("screencap produced no file")
             val bytes = tmp.readBytes()
             runCatching { tmp.delete() }
             val out = File(BASE, "shot-0.png")
             writeBytesAtomic(out, bytes, "shot")
+            // 落盘复核:长度对不上说明写的是旧文件,报失败不报旧图成功。
+            if (out.length() != bytes.size.toLong()) return errorJson("shot write failed")
             runCatching { out.setReadable(true, false) }
             return okJson("displayId" to 0, "path" to out.absolutePath, "bytes" to bytes.size)
         }
@@ -1523,6 +1732,7 @@ object MikaCtl {
         if (png == null) return errorJson("no frame yet on display $id")
         val out = File(BASE, "shot-$id.png")
         writeBytesAtomic(out, png, "shot")
+        if (out.length() != png.size.toLong()) return errorJson("shot write failed")
         writeBytesAtomic(latestPngFile, png, "shot")
         return okJson("displayId" to id, "path" to out.absolutePath, "bytes" to png.size)
     }
@@ -1540,29 +1750,44 @@ object MikaCtl {
     private fun captureMainRaw(): Bitmap? {
         val proc = runCatching { Runtime.getRuntime().exec(arrayOf("/system/bin/screencap")) }
             .getOrNull() ?: return null
-        val bytes = try {
-            // 必须边跑边读到底:raw 约 13MB,管道缓冲只有 64KB,不读会把子进程堵死
-            val out = ByteArrayOutputStream(13 * 1024 * 1024)
-            val buf = ByteArray(256 * 1024)
-            val deadline = System.currentTimeMillis() + 10_000
-            val ins = proc.inputStream
-            while (true) {
-                val n = ins.read(buf)
-                if (n < 0) break
-                out.write(buf, 0, n)
-                if (System.currentTimeMillis() > deadline) {
-                    runCatching { proc.destroyForcibly() }
-                    log("raw main capture timeout")
-                    return null
+        // 读流放单独线程,主线程用 waitFor 带超时等进程:旧实现 deadline 只在
+        // read() 返回后查,screencap 卡住不出数据时 read 永久阻塞、守护进程挂死。
+        // 超时杀进程,读线程随管道关闭退出。必须边跑边读到底:raw 约 13MB,
+        // 管道缓冲只有 64KB,不读会把子进程堵死。
+        val out = ByteArrayOutputStream(13 * 1024 * 1024)
+        val overflow = java.util.concurrent.atomic.AtomicBoolean(false)
+        val reader = Thread {
+            runCatching {
+                proc.inputStream.use { ins ->
+                    val buf = ByteArray(256 * 1024)
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n < 0) break
+                        synchronized(out) { out.write(buf, 0, n) }
+                        if (out.size() > RAW_CAPTURE_MAX_BYTES) {
+                            overflow.set(true)
+                            runCatching { proc.destroyForcibly() }
+                            break
+                        }
+                    }
                 }
             }
-            runCatching { proc.waitFor(2, java.util.concurrent.TimeUnit.SECONDS) }
-            out.toByteArray()
-        } catch (t: Throwable) {
+        }.apply { isDaemon = true; start() }
+        val done = runCatching { proc.waitFor(10, java.util.concurrent.TimeUnit.SECONDS) }
+            .getOrDefault(false)
+        if (!done) {
             runCatching { proc.destroyForcibly() }
-            log("raw main capture failed: ${t.message}")
+            log("raw main capture timeout")
+            reader.join(1_000)
             return null
         }
+        reader.join(2_000)
+        if (overflow.get()) {
+            log("raw main capture overflow")
+            return null
+        }
+        if (runCatching { proc.exitValue() }.getOrDefault(-1) != 0) return null
+        val bytes = synchronized(out) { out.toByteArray() }
         if (bytes.size < 16) return null
         fun le32(off: Int) = (bytes[off].toInt() and 0xFF) or
             ((bytes[off + 1].toInt() and 0xFF) shl 8) or
@@ -1582,6 +1807,8 @@ object MikaCtl {
     /** 主屏抓帧·PNG 路径(raw 回退):screencap -p 出全图 PNG 落盘再全尺寸解码,慢但稳。 */
     private fun captureMainPng(): Bitmap? {
         val tmp = File(BASE, "main-cap.png")
+        // 先删旧 tmp 再跑:screencap 失败时不产文件,残留的旧图会被当成本次结果返回。
+        runCatching { tmp.delete() }
         val proc = runCatching {
             Runtime.getRuntime().exec(arrayOf("/system/bin/screencap", "-p", tmp.absolutePath))
         }.getOrNull() ?: return null
@@ -1589,6 +1816,11 @@ object MikaCtl {
             .getOrDefault(false)
         if (!done) {
             runCatching { proc.destroyForcibly() }
+            runCatching { tmp.delete() }
+            return null
+        }
+        if (runCatching { proc.exitValue() }.getOrDefault(-1) != 0) {
+            runCatching { tmp.delete() }
             return null
         }
         if (!tmp.isFile || tmp.length() == 0L) return null
@@ -1615,6 +1847,7 @@ object MikaCtl {
             val out = File(BASE, "shot-0.jpg")
             val (w, h, size) = encodeScaledJpeg(bmp, maxWidth, quality, out)
             bmp.recycle()
+            if (out.length() != size.toLong()) return errorJson("shot write failed")
             return okJson(
                 "displayId" to 0, "path" to out.absolutePath, "bytes" to size,
                 "width" to w, "height" to h, "origWidth" to ow, "origHeight" to oh,
@@ -1624,7 +1857,14 @@ object MikaCtl {
         val key = "$maxWidth/$quality"
         val stamp = ad.lastFrameAt()
         if (stamp != null && lastJpegStamp[id] == stamp && lastJpegKey[id] == key) {
-            lastJpegMeta[id]?.let { return it.toString() }
+            // 缓存命中还要文件真在且长度对得上:文件被外部删掉/截断时回缓存元数据
+            // 会让电脑侧拉到不存在或旧的文件,此时落回重新编码。
+            val cached = lastJpegMeta[id]
+            val cachedFile = File(BASE, "shot-$id.jpg")
+            if (cached != null && cachedFile.isFile &&
+                cachedFile.length() == cached.optLong("bytes", -1L)) {
+                return cached.toString()
+            }
         }
         var bmp: Bitmap? = null
         for (i in 0 until 20) {
@@ -1638,6 +1878,7 @@ object MikaCtl {
         val out = File(BASE, "shot-$id.jpg")
         val (w, h, size) = encodeScaledJpeg(bmp, maxWidth, quality, out)
         bmp.recycle()
+        if (out.length() != size.toLong()) return errorJson("shot write failed")
         val meta = JSONObject()
             .put("ok", true)
             .put("displayId", id)
@@ -1950,6 +2191,7 @@ object MikaCtl {
                     val width = if (step.has("width")) step.optInt("width") else w
                     val height = if (step.has("height")) step.optInt("height") else h
                     val density = if (step.has("dpi")) step.optInt("dpi") else dpi
+                    displaySizeError(width, height, density)?.let { throw RecipeStepFail(idx, it) }
                     val ad = AgentDisplay(service, width, height, density, service.displayManager)
                     synchronized(displays) { displays[ad.displayId] = ad }
                     run.displayId = ad.displayId
@@ -2029,10 +2271,7 @@ object MikaCtl {
                     val x1 = step.optInt("x1"); val y1 = step.optInt("y1")
                     val x2 = step.optInt("x2"); val y2 = step.optInt("y2")
                     val dur = step.optLong("durationMs", 300L)
-                    val steps = maxOf(2, (dur / 16).toInt())
-                    val xs = IntArray(steps + 1) { x1 + (x2 - x1) * it / steps }
-                    val ys = IntArray(steps + 1) { y1 + (y2 - y1) * it / steps }
-                    val ts = LongArray(steps + 1) { dur * it / steps }
+                    val (xs, ys, ts) = strokeArrays(x1, y1, x2, y2, dur)
                     if (!service.injectStroke(id, xs, ys, ts)) throw RecipeStepFail(idx, "swipe 注入失败")
                 }
                 "type" -> {
@@ -2079,7 +2318,7 @@ object MikaCtl {
             if (typ != "gate" && typ != "verify") {
                 recipeWaitSpec(run, step.optJSONObject("waitAfter"), "waitAfter")
             }
-            val post = step.optLong("postMs", 0L)
+            val post = step.optLong("postMs", 0L).coerceIn(0L, RECIPE_WAIT_MAX_MS)
             if (post > 0) Thread.sleep(post)
             val ms = System.currentTimeMillis() - t
             run.log("    ok (${ms}ms)")
@@ -2094,7 +2333,22 @@ object MikaCtl {
      * 成功/失败/gate 三种收尾都落日志与状态,返回带 exitCode 的结果 JSON。
      * 失败保留虚拟屏现场不关(与 v1 一致,方便人工看)。
      */
+    /**
+     * 配方名白名单:只留字母数字与 . _ -,其余换成 _;含 ".." 或清洗后为空的
+     * 退回 [fallback]。配方名会拼进日志/存证文件路径,不清洗则 JSON 里的
+     * name="../../x" 能把文件写到 BASE 之外(路径穿越)。
+     */
+    private fun sanitizeRecipeName(raw: String, fallback: String): String {
+        val cleaned = raw.replace(Regex("[^A-Za-z0-9._-]"), "_").trim('.')
+        return if (cleaned.isEmpty() || cleaned.contains("..")) fallback else cleaned
+    }
+
     private fun runRecipe(fileName: String, fromStep: Int): String {
+        // 文件名参数只认纯文件名:带路径分隔符或 .. 直接拒,不靠 File().name 默默截断
+        if (fileName.contains('/') || fileName.contains('\\') || fileName.contains("..")) {
+            return recipeResultJson(2, null, null, "配方文件名不合法: $fileName",
+                null, null, 0L, JSONArray(), null)
+        }
         val safeName = File(fileName).name
         val file = File(RECIPE_DIR, safeName)
         if (!file.isFile) {
@@ -2104,7 +2358,10 @@ object MikaCtl {
         val recipe = runCatching { JSONObject(file.readText()) }.getOrNull()
             ?: return recipeResultJson(2, null, null, "配方 JSON 解析失败: $safeName",
                 null, null, 0L, JSONArray(), null)
-        val name = recipe.optString("name").ifEmpty { safeName.removeSuffix(".json") }
+        val name = sanitizeRecipeName(
+            recipe.optString("name").ifEmpty { safeName.removeSuffix(".json") },
+            safeName.removeSuffix(".json"),
+        )
         val title = recipe.optString("title").ifEmpty { name }
         val steps = recipe.optJSONArray("steps")
         if (steps == null || steps.length() == 0) {
@@ -2192,10 +2449,11 @@ object MikaCtl {
         val steps = recipe.optJSONArray("steps") ?: return fallback
         for (i in 0 until steps.length()) {
             val s = steps.optJSONObject(i) ?: continue
-            sum += s.optLong("timeoutMs", 0L)
-            sum += s.optJSONObject("waitBefore")?.optLong("timeoutMs", 0L) ?: 0L
-            sum += s.optJSONObject("waitAfter")?.optLong("timeoutMs", 0L) ?: 0L
-            sum += s.optLong("postMs", 0L) + 5_000L
+            // 与守护进程侧钳制同口径:每项等待最多按 RECIPE_WAIT_MAX_MS 计
+            sum += s.optLong("timeoutMs", 0L).coerceIn(0L, RECIPE_WAIT_MAX_MS)
+            sum += (s.optJSONObject("waitBefore")?.optLong("timeoutMs", 0L) ?: 0L).coerceIn(0L, RECIPE_WAIT_MAX_MS)
+            sum += (s.optJSONObject("waitAfter")?.optLong("timeoutMs", 0L) ?: 0L).coerceIn(0L, RECIPE_WAIT_MAX_MS)
+            sum += s.optLong("postMs", 0L).coerceIn(0L, RECIPE_WAIT_MAX_MS) + 5_000L
         }
         return (sum + 180_000L).coerceIn(180_000L, 1_800_000L)
     }

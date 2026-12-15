@@ -33,6 +33,11 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 internal class ScreenSpill(private val screen: AndroidScreen) {
 
+    private companion object {
+        /** 等用户在主屏上选 App 的上限;超时按没选收尾,任务不再无限期等。 */
+        const val USER_PICK_TIMEOUT_MS = 60_000L
+    }
+
     /** 一次动作的盯梢:[since] 开始的时刻,[topBefore] 那时主屏最上面的任务,[agentTopBefore] 那时 Mika 屏上最上面的任务,
      * [userActiveBefore] 动作开始前用户刚在主屏上动过手。 */
     internal class Watch(val since: Long, val topBefore: Int, val agentTopBefore: Int, val userActiveBefore: Boolean)
@@ -281,7 +286,15 @@ internal class ScreenSpill(private val screen: AndroidScreen) {
     suspend fun awaitUserPick(): AndroidScreen.PickResult? = withContext(Dispatchers.IO) {
         val p = _userPick.value ?: return@withContext null
         try {
+            // 等用户选有上限:用户一直不选时任务不能无限期挂在这里。
+            // 超时按「没选就关掉」收尾(pendingReport 记 closed),任务据此另作决定。
+            val pickDeadline = SystemClock.uptimeMillis() + USER_PICK_TIMEOUT_MS
             while (runCatching { screen.shell.displayOfTask(p.taskId) }.getOrDefault(-1) == Display.DEFAULT_DISPLAY) {
+                if (SystemClock.uptimeMillis() >= pickDeadline) {
+                    Log.w(AndroidScreen.TAG, "user pick timed out after ${USER_PICK_TIMEOUT_MS}ms (task ${p.taskId})")
+                    pendingReport = Spill(OpenedElsewhere(p.packageName, p.app, pulledBack = false, picker = true, closed = true), null)
+                    return@withContext AndroidScreen.PickResult.Settled
+                }
                 runCatching { screen.shell.watchMainScreen(AndroidScreen.SPILL_WINDOW_MS.toInt()) }
                 delay(AndroidScreen.PICK_POLL_MS)
             }

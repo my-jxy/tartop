@@ -127,7 +127,7 @@ func runStage3Test(srv *tsnet.Server) {
 		}
 		phase = ""
 	}
-	// openclose 阶段：只读开屏决定验收（2026-12-14 产品决定）。
+	// openclose 阶段：只读开屏决定验收（2026-12-14 小柠檬定）。
 	// 需 TS_TOKEN=操控令牌、TS_READ_TOKEN=只读令牌。
 	if phase == "openclose" {
 		readTok := os.Getenv("TS_READ_TOKEN")
@@ -243,7 +243,7 @@ func runStage3Test(srv *tsnet.Server) {
 	st, out = s.cmd(true, "open")
 	var disp string
 	if scope == "read" {
-		// 2026-12-14 产品决定：只读可 open、可 close 自己开的屏；launch/tap 仍 scope_denied
+		// 2026-12-14 小柠檬定：只读可 open、可 close 自己开的屏；launch/tap 仍 scope_denied
 		s.expect("read_open_ok", st == 200 && out["ok"] == true, fmt.Sprintf("status=%d body=%v", st, out))
 		if f, ok := out["displayId"].(float64); ok {
 			disp = fmt.Sprintf("%d", int(f))

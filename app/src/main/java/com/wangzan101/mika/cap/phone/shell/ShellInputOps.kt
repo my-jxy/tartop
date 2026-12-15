@@ -128,37 +128,70 @@ internal fun ShellService.sendCtrlKey(displayId: Int, keyCode: Int): Int {
 
 @SuppressLint("DiscouragedPrivateApi")
 internal fun ShellService.sendAsciiText(displayId: Int, taskId: Int, packageName: String, text: String): Int {
-    if (displayId <= Display.DEFAULT_DISPLAY || !ownDisplay(displayId) || taskId < 0 || !AsciiTextKeys.supports(text)) {
-        return AsciiTextKeys.NOT_SENT
+    val typed = sendAsciiTextCounted(displayId, taskId, packageName, text)
+    return when {
+        typed == text.length -> AsciiTextKeys.DISPATCHED
+        typed == 0 -> AsciiTextKeys.NOT_SENT
+        // A failed dispatch can leave a prefix. Never replay it through another input route.
+        else -> AsciiTextKeys.UNCONFIRMED
     }
-    val (events, targetUid) = runCatching {
-        val task = tasksOn(displayId).firstOrNull() ?: return AsciiTextKeys.NOT_SENT
+}
+
+/**
+ * 逐字注入 ASCII,返回已完整投递的字符数(0..text.length)。中途失败停在
+ * 失败字之前,已投递的前缀是确定的,调用方据此只补粘未输入的后半段,
+ * 不整段重粘造成前缀重复。某字投递一半失败时尽力补发它的抬起事件,
+ * 免得 Shift 之类的修饰键悬着。
+ */
+@SuppressLint("DiscouragedPrivateApi")
+internal fun ShellService.sendAsciiTextCounted(displayId: Int, taskId: Int, packageName: String, text: String): Int {
+    if (displayId <= Display.DEFAULT_DISPLAY || !ownDisplay(displayId) || taskId < 0 || !AsciiTextKeys.supports(text)) {
+        return 0
+    }
+    val (kcm, targetUid) = runCatching {
+        val task = tasksOn(displayId).firstOrNull() ?: return 0
         val top = TASK_INFO.getField("topActivity").get(task) as? ComponentName
         if (TASK_INFO.getField("taskId").getInt(task) != taskId || top?.packageName != packageName) {
-            return AsciiTextKeys.NOT_SENT
+            return 0
         }
         val uid = if (Build.VERSION.SDK_INT >= 33) {
             val user = TASK_INFO.getField("userId").getInt(task)
             val pm = context.packageManager
             (pm.javaClass.getMethod("getPackageUidAsUser", String::class.java, Int::class.java, Int::class.java)
-                .invoke(pm, packageName, 0, user) as Int).takeIf { it >= 0 } ?: return AsciiTextKeys.NOT_SENT
+                .invoke(pm, packageName, 0, user) as Int).takeIf { it >= 0 } ?: return 0
         } else null
-        val keys = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(text.toCharArray())
-            ?.takeIf { it.isNotEmpty() } ?: return AsciiTextKeys.NOT_SENT
-        keys to uid
-    }.getOrElse { return AsciiTextKeys.NOT_SENT }
+        KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD) to uid
+    }.getOrElse { return 0 }
 
-    for (event in events) {
-        if (!ownDisplay(displayId) || (targetUid == null && topTaskId(displayId) != taskId)) {
-            return AsciiTextKeys.UNCONFIRMED
+    var typed = 0
+    for (c in text) {
+        if (!ownDisplay(displayId) || (targetUid == null && topTaskId(displayId) != taskId)) return typed
+        val events = kcm.getEvents(charArrayOf(c))?.takeIf { it.isNotEmpty() } ?: return typed
+        var charSent = true
+        for (event in events) {
+            event.source = InputDevice.SOURCE_KEYBOARD
+            val sent = if (targetUid != null) injectTo(event, displayId, targetUid)
+                else inject(event, displayId, waitForFinish = true)
+            if (!sent) {
+                charSent = false
+                // 补发本字剩余的抬起事件收尾(修饰键不悬着);补发失败也无能为力
+                for (rest in events) {
+                    if (rest.action == KeyEvent.ACTION_UP) {
+                        rest.source = InputDevice.SOURCE_KEYBOARD
+                        if (targetUid != null) injectTo(rest, displayId, targetUid)
+                        else inject(rest, displayId, waitForFinish = true)
+                    }
+                }
+                break
+            }
         }
-        event.source = InputDevice.SOURCE_KEYBOARD
-        val sent = if (targetUid != null) injectTo(event, displayId, targetUid)
-            else inject(event, displayId, waitForFinish = true)
-        // A failed dispatch can leave a prefix. Never replay it through another input route.
-        if (!sent) return AsciiTextKeys.UNCONFIRMED
+        if (!charSent) return typed
+        typed++
+        // 逐字节拍:同时间戳的按键事件连发会被输入分发/Compose 吞字
+        // (2026-12-15 实证 rimet 打成 rmet),每字之间留处理间隔
+        Thread.sleep(35)
     }
-    return AsciiTextKeys.DISPATCHED
+    return typed
 }
 
 internal fun ShellService.sendTap(displayId: Int, x: Int, y: Int): Boolean {

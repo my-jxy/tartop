@@ -110,18 +110,34 @@ def do_waitfor(display, texts, timeout_ms, why):
 
 
 def fetch_tree(display):
-    """经 phone.sh tree(gzip 通道)取全量树 JSON 到 VM /tmp 并读回。"""
+    """经 phone.sh tree(gzip 通道)取全量树 JSON 到 VM /tmp 并读回。
+
+    读树失败必须停步,绝不许拿上一轮的旧树点按(评审严重项 8):调
+    phone.sh 前先删旧文件,phone.sh 非零退出直接抛错,读回前再验
+    文件 mtime 不早于本次调用起点,三道一起堵死旧树冒充新树。
+    """
     t = time.time()
     if not os.path.isfile(PHONE_SH):
         raise MikaError(f"TARTOP_PHONE_SH 指向的脚本不存在({PHONE_SH}):--local 模式读树需要 phone.sh(默认设备侧回放不需要)")
-    subprocess.run([PHONE_SH, "tree", str(display)], capture_output=True, text=True, timeout=60)
+    path = f"/tmp/phone-tree-{display}.json"
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    p = subprocess.run([PHONE_SH, "tree", str(display)], capture_output=True, text=True, timeout=60)
     dur = int((time.time() - t) * 1000)
     acct["calls"] += 1
     acct["tree"] += dur
-    path = f"/tmp/phone-tree-{display}.json"
+    if p.returncode != 0:
+        tail = ((p.stderr or "") + (p.stdout or "")).strip().splitlines()
+        raise MikaError(f"读树失败(phone.sh tree 退出码 {p.returncode}): {tail[-1] if tail else '无输出'}")
     try:
+        if os.path.getmtime(path) < t:
+            raise MikaError(f"读树失败({path} 不是本次新拉的树,mtime 早于调用起点)")
         with open(path, encoding="utf-8") as f:
             return json.load(f)
+    except MikaError:
+        raise
     except Exception as e:
         raise MikaError(f"读树 JSON 失败({path}): {e}")
 
