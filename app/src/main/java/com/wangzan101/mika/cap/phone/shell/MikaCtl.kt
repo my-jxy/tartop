@@ -1351,11 +1351,14 @@ object MikaCtl {
             }
             if (focused != null && !focused.optBoolean("ok")) {
                 // 无障碍 FOCUS/CLICK 没把焦点注册上时(SearchView 实测),
-                // 按可编辑节点坐标真点一次,输入焦点走触摸路落地
+                // 按可编辑节点坐标真点一次,输入焦点走触摸路落地。
+                // 落点取字段下半部（高度 3/4 处）：字段上半部常被动作栏/
+                // 浮动工具条等覆盖层挡住（夹具实测中心点被覆盖层吃掉、
+                // 焦点不上），下半部命中率更高；x 仍取中心。
                 val b = focused.optJSONArray("bounds")
                 if (b != null && b.length() == 4) {
                     val cx = (b.optInt(0) + b.optInt(2)) / 2
-                    val cy = (b.optInt(1) + b.optInt(3)) / 2
+                    val cy = b.optInt(1) + (b.optInt(3) - b.optInt(1)) * 3 / 4
                     val tapped = service.injectTap(displayId, cx, cy)
                     log("type: focus tap fallback at $cx,$cy ok=$tapped")
                     Thread.sleep(450)

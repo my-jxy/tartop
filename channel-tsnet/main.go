@@ -159,6 +159,7 @@ func main() {
 	})
 
 	mux.HandleFunc("/cmd", handleCmd)
+	mux.HandleFunc("/mcp", handleMCP)
 	mux.HandleFunc("/file", handleFile)
 	mux.HandleFunc("/pair", handlePair)
 	mux.HandleFunc("/config/status", handleConfigStatus)
@@ -518,6 +519,43 @@ func cmdTimeout(argv []string) time.Duration {
 	}
 }
 
+// captureWriter 捕获 handler 写出的状态码与响应体，供 runCmd 把同一套
+// 命令执行逻辑以函数形式复用（/cmd 与 /mcp 共用，鉴权路径不分叉）。
+type captureWriter struct {
+	header http.Header
+	code   int
+	body   []byte
+}
+
+func (c *captureWriter) Header() http.Header {
+	if c.header == nil {
+		c.header = http.Header{}
+	}
+	return c.header
+}
+
+func (c *captureWriter) WriteHeader(code int) { c.code = code }
+
+func (c *captureWriter) Write(p []byte) (int, error) {
+	if c.code == 0 {
+		c.code = http.StatusOK
+	}
+	c.body = append(c.body, p...)
+	return len(p), nil
+}
+
+// runCmd 执行一条通道命令并返回 (响应体, HTTP 状态码)。令牌分级、只读
+// close 归属、敏感禁区、open 限额、type 协议转换、执行后复核全部在此，
+// /cmd 与 /mcp 工具调用共用同一实现，不另开权限口。
+func runCmd(tok *authToken, argv []string) ([]byte, int) {
+	rec := &captureWriter{}
+	handleCmdCore(rec, tok, argv)
+	if rec.code == 0 {
+		rec.code = http.StatusOK
+	}
+	return rec.body, rec.code
+}
+
 func handleCmd(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if r.Method != http.MethodPost {
@@ -538,6 +576,13 @@ func handleCmd(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, `{"ok":false,"error":"argv required"}`)
 		return
 	}
+	body, status := runCmd(tok, req.Argv)
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+func handleCmdCore(w http.ResponseWriter, tok *authToken, argvIn []string) {
+	req := struct{ Argv []string }{Argv: argvIn}
 	if !cmdAllowlist[req.Argv[0]] {
 		w.WriteHeader(http.StatusForbidden)
 		fmt.Fprintf(w, `{"ok":false,"error":"command not allowed: %s"}`+"\n", req.Argv[0])
@@ -768,42 +813,37 @@ func execMikaCmd(argv []string) ([]byte, int) {
 // handleFile 只服务通道产物（tree-*/shot-*），且必须命中归属登记（S1）：
 // 调用方须为登记令牌或操控令牌，取文件时复核该屏当前前台仍非敏感；
 // 无登记者（本机 phone.sh 留下的主屏产物等）通道一律拒绝。
-func handleFile(w http.ResponseWriter, r *http.Request) {
-	tok := authenticate(w, r)
-	if tok == nil {
-		return
+// readChannelFile 按 /file 的全部复核规则读取通道产物（归属登记、令牌
+// 归属、主屏拒绝、前台敏感复核），返回 (数据, Content-Type, 状态码, 错误体)。
+// /file 与 /mcp 的 tree/screenshot 工具共用，不分叉校验。
+func readChannelFile(tok *authToken, name string) ([]byte, string, int, []byte) {
+	errBody := func(code string) []byte {
+		return []byte(fmt.Sprintf(`{"ok":false,"error":%q}`, code))
 	}
-	name := r.URL.Query().Get("name")
 	if name == "" || filepath.Base(name) != name || strings.Contains(name, "..") {
-		http.Error(w, `{"ok":false,"error":"bad name"}`, http.StatusBadRequest)
-		return
+		return nil, "", http.StatusBadRequest, errBody("bad name")
 	}
 	isTree := strings.HasPrefix(name, "tree-") && (strings.HasSuffix(name, ".json") || strings.HasSuffix(name, ".txt"))
 	isShot := strings.HasPrefix(name, "shot-") && (strings.HasSuffix(name, ".jpg") || strings.HasSuffix(name, ".png"))
 	if !isTree && !isShot {
-		http.Error(w, `{"ok":false,"error":"file_not_served"}`, http.StatusForbidden)
-		return
+		return nil, "", http.StatusForbidden, errBody("file_not_served")
 	}
 	owner, known := fileOwnerOf(name)
 	if !known {
-		http.Error(w, `{"ok":false,"error":"file_not_owned"}`, http.StatusForbidden)
-		return
+		return nil, "", http.StatusForbidden, errBody("file_not_owned")
 	}
 	if tok.Scope != "control" && owner.TokenID != tok.ID {
-		http.Error(w, `{"ok":false,"error":"file_not_owned"}`, http.StatusForbidden)
-		return
+		return nil, "", http.StatusForbidden, errBody("file_not_owned")
 	}
 	if owner.Disp == "0" {
-		http.Error(w, `{"ok":false,"error":"main_display_denied"}`, http.StatusForbidden)
-		return
+		return nil, "", http.StatusForbidden, errBody("main_display_denied")
 	}
 	fg := foregroundPackage(owner.Disp)
 	if _, hit := sensitiveApp(fg); hit || fg == "" {
 		_ = os.Remove(filepath.Join(mikaopBase, name))
 		_ = os.Remove(filepath.Join(treeBridgeDir(), name))
 		forgetFileOwner(name)
-		http.Error(w, `{"ok":false,"error":"sensitive_app"}`, http.StatusForbidden)
-		return
+		return nil, "", http.StatusForbidden, errBody("sensitive_app")
 	}
 	// 树产物读无障碍桥目录那份（App 属主 0660）；BASE 副本已收紧为
 	// shell 独占，App 进程读不到。截图仍在 BASE（守护进程写入即可读）。
@@ -813,18 +853,32 @@ func handleFile(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		http.Error(w, `{"ok":false,"error":"not found"}`, http.StatusNotFound)
-		return
+		return nil, "", http.StatusNotFound, errBody("not found")
 	}
+	ct := "text/plain; charset=utf-8"
 	switch filepath.Ext(name) {
 	case ".png":
-		w.Header().Set("Content-Type", "image/png")
+		ct = "image/png"
 	case ".jpg", ".jpeg":
-		w.Header().Set("Content-Type", "image/jpeg")
+		ct = "image/jpeg"
 	case ".json":
-		w.Header().Set("Content-Type", "application/json")
-	default:
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		ct = "application/json"
 	}
+	return data, ct, http.StatusOK, nil
+}
+
+func handleFile(w http.ResponseWriter, r *http.Request) {
+	tok := authenticate(w, r)
+	if tok == nil {
+		return
+	}
+	data, ct, status, errB := readChannelFile(tok, r.URL.Query().Get("name"))
+	if status != http.StatusOK {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write(errB)
+		return
+	}
+	w.Header().Set("Content-Type", ct)
 	_, _ = w.Write(data)
 }

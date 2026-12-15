@@ -166,6 +166,48 @@ USB 插线自动识别唯一设备；无线调试先 `pair` 再 `connect`
 `tree` 的紧凑文本由同目录 `tools/tree-compact.py` 生成；
 要原始 JSON 直接读 `/tmp/phone-tree-<id>.json`，别改脚本输出口径。
 
+## 通道 MCP 接口（无电脑通道）
+
+通道启用后，尾网 HTTP 服务在 `/cmd` 之外另有 `POST /mcp`：
+MCP（Model Context Protocol）Streamable HTTP 端点，JSON-RPC 2.0，
+无状态（只回 JSON，不开 SSE；GET 返回 405）。支持协议版本
+2025-06-18 / 2025-03-26 / 2024-11-05（协商回显客户端版本）。
+鉴权与 `/cmd` 相同：`Authorization: Bearer <配对令牌>`，
+无/错令牌 401、暂停中 403。
+
+工具与通道命令一一对应，执行走与 `/cmd` 同一条管线
+（令牌分级、只读 close 归属、敏感应用禁区、open 限额、
+执行后复核全部复用，不另开权限口）：
+
+| MCP 工具 | 通道命令 | 级别 |
+|---|---|---|
+| `tartop_ping` | `ping` | 只读 |
+| `tartop_open_display` | `open [宽 高 dpi]` | 只读（限额内） |
+| `tartop_close_display` | `close <id>` | 只读仅限自己开的屏 |
+| `tartop_close_all_displays` | `closeall` | 操控 |
+| `tartop_launch` | `launch <id> <包名>` | 操控 |
+| `tartop_top` | `top <id>` | 只读 |
+| `tartop_tree` | `tree <id>` | 只读 |
+| `tartop_screenshot` | `shot/shotfull <id>` | 只读 |
+| `tartop_tap` | `tap <id> <x> <y>` | 操控 |
+| `tartop_swipe` | `swipe <id> ...` | 操控 |
+| `tartop_type` | `type <id> <文字>` | 操控 |
+| `tartop_key` | `key <id> <按键>` | 操控 |
+| `tartop_waitfor` | `waitfor <id> <目标> <超时>` | 只读 |
+| `tartop_island` | `island ...` | 操控 |
+| `tartop_pulse` | `pulse ...` | 操控 |
+| `tartop_shrink` | `shrink <路径> ...` | 操控 |
+
+结果语义：命令回执 JSON 原样进 `structuredContent`，文本内容
+给同一份 JSON；`tartop_tree` 另附控件树文本（`format=compact`
+默认，与 `phone.sh tree` 同口径的紧凑文本；`text` 全文、`json`
+结构化）；`tartop_screenshot` 另附图片内容（base64）。
+命令被拒（分级/禁区/守护进程报错）时 `isError=true`，错误码与
+`/cmd` 一致（`scope_denied` / `sensitive_app` /
+`not_display_owner` / `main_display_denied` 等）；参数错误与
+未知工具走 JSON-RPC 错误 `-32602`。只读令牌调操控工具被拒，
+敏感名单命中（前台应用或 launch 目标）被拒，与 `/cmd` 同路。
+
 ## 配方
 
 配方是 JSON 文件，一条流程一个文件。回放整条在守护进程内闭环执行
