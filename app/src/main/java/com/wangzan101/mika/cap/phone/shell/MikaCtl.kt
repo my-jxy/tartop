@@ -1330,18 +1330,23 @@ object MikaCtl {
         }
         // 密码框基线长度：输入前框内已有长度（-1=未知/非密码框）。
         // 部分落地恢复只在基线为 0 时做（清空重粘不会毁用户已有文本）。
-        var pwBaseline = if (focusCheck?.optBoolean("is_password") == true) focusCheck.optInt("text_after_len", -1) else -1
+        // 复审修复：基线只认 code=ok 的回读。no_focused_input 时
+        // text_after 缺失，optString 兜底的 "" 不是已知空基线——误记
+        // 空基线后 focusEditable 再失败走坐标真点，replaceAll 分流会
+        // 把用户原有文本整段抹掉。
+        var pwBaseline = if (focusCheck?.optString("code") == "ok" && focusCheck.optBoolean("is_password")) focusCheck.optInt("text_after_len", -1) else -1
         // 非密码框输入前文本基线：回退粘贴前用回读与基线比对实证零落地，
-        // 不再靠「setText ok=false 推定没落地」。null=基线未知（桥不可用）。
-        var baselineText: String? = if (focusCheck != null && !focusCheck.optBoolean("is_password")) {
+        // 不再靠「setText ok=false 推定没落地」。null=基线未知（桥不可用
+        // 或无焦点回读），未知时不许按空基线处理。
+        var baselineText: String? = if (focusCheck?.optString("code") == "ok" && !focusCheck.optBoolean("is_password") && focusCheck.has("text_after")) {
             focusCheck.optString("text_after", "")
         } else null
         if (focusCheck != null && focusCheck.optString("code") == "no_focused_input") {
             val focused = bridgeInputAction(displayId, "focusEditable")
             // 复审修复：只记 ok/code/文本长度，不记结果 JSON 原文（含 text_after 焦点框文本）
             log("type: focusEditable ok=${focused?.optBoolean("ok")} code=${focused?.optString("code")} textAfterLen=${focused?.optInt("text_after_len", -1)}")
-            if (focused?.optBoolean("is_password") == true) pwBaseline = focused.optInt("text_after_len", -1)
-            if (focused != null && !focused.optBoolean("is_password") && focused.has("text_after")) {
+            if (focused?.optString("code") == "ok" && focused.optBoolean("is_password")) pwBaseline = focused.optInt("text_after_len", -1)
+            if (focused?.optString("code") == "ok" && !focused.optBoolean("is_password") && focused.has("text_after")) {
                 baselineText = focused.optString("text_after", "")
             }
             if (focused != null && !focused.optBoolean("ok")) {
@@ -1354,6 +1359,24 @@ object MikaCtl {
                     val tapped = service.injectTap(displayId, cx, cy)
                     log("type: focus tap fallback at $cx,$cy ok=$tapped")
                     Thread.sleep(450)
+                    // 复审修复：真点后补抓基线。点前无焦点回读、focusEditable
+                    // 又失败时基线为 null（未知），不补抓就只能在非空框上
+                    // 拒绝输入；补抓只认 code=ok 的回读，抓不到仍为未知。
+                    // 真点后焦点注册同样有延迟，轮询等它落地再抓（单发
+                    // 450ms 实测不够：模拟器判别性验证中焦点晚于补抓注册，
+                    // 基线仍为未知、部分落地只能报错拒绝）。
+                    for (i in 0 until 4) {
+                        val afterTap = bridgeInputAction(displayId, "focusedText")
+                        if (afterTap?.optString("code") == "ok") {
+                            if (afterTap.optBoolean("is_password")) {
+                                pwBaseline = afterTap.optInt("text_after_len", -1)
+                            } else if (afterTap.has("text_after")) {
+                                baselineText = afterTap.optString("text_after", "")
+                            }
+                            break
+                        }
+                        Thread.sleep(300)
+                    }
                 }
             }
         }
@@ -1392,7 +1415,14 @@ object MikaCtl {
                             return errorJson("type failed: cannot verify baseline after keys dispatch")
                         }
                         cur == base -> { replaceAll = false; pasteText = text } // 零落地实证:追加
-                        else -> { replaceAll = true; pasteText = base + text } // 部分落地:修到基线+全文
+                        cur.startsWith(base) -> { replaceAll = true; pasteText = base + text } // 部分落地:修到基线+全文
+                        else -> {
+                            // 复审修复：框内文本不以基线为前缀，说明内容已被
+                            // 基线之外的因素改动（焦点串框/外部编辑），整段
+                            // replace 修到「基线+全文」会抹掉未知内容，如实报错。
+                            log("type aborted: field content diverged from baseline after keys dispatch (curLen=${cur.length} baseLen=${base.length})")
+                            return errorJson("type failed: field content changed unexpectedly after keys dispatch")
+                        }
                     }
                 }
             }
@@ -1427,6 +1457,16 @@ object MikaCtl {
         // 不一致且未整段落地=部分落地，不再回退，如实报错让调用方处理。
         // 基线未知（桥不可用）时退回旧启发式并在日志标注为推定。
         var prePaste = bridgeInputAction(displayId, "focusedText")
+        // 复审修复：回读为 null（桥超时）时状态未知，setText 可能已部分
+        // 落地、也可能被服务迟到执行，放行粘贴回退正是叠字面。重试一次，
+        // 仍读不到就拒绝回退，不拿未知状态赌零落地。
+        if (prePaste == null) {
+            prePaste = bridgeInputAction(displayId, "focusedText")
+        }
+        if (prePaste == null) {
+            log("type aborted: cannot read back field state before paste fallback (bridge timeout)")
+            return errorJson("type failed: cannot verify field state before paste fallback")
+        }
         // 密码框长度读不到多为焦点注册延迟：轮询几次再判不可判定
         if (prePaste != null && prePaste.optBoolean("is_password") && prePaste.optInt("text_after_len", -1) < 0) {
             for (i in 0 until 3) {
@@ -1456,7 +1496,14 @@ object MikaCtl {
                 log("type aborted: password length unreadable before paste fallback")
                 return errorJson("type failed: cannot verify password field state before paste fallback")
             }
-            // len==pwBaseline：零落地回读实证，继续粘贴路径
+            if (pwBaseline < 0 && len > 0) {
+                // 复审修复：基线未知且框非空，分不清「原有文本零落地」与
+                // 「部分落地」，部分粘贴检查不能被基线守卫跳过，拒绝回退。
+                // len==0 时框为空即零落地实证（粘贴只增不减），可放行。
+                log("type aborted: password baseline unknown with len=$len, cannot prove zero landing before paste fallback")
+                return errorJson("type failed: cannot verify password field state before paste fallback")
+            }
+            // len==pwBaseline（或基线未知且 len==0）：零落地回读实证，继续粘贴路径
         } else if (prePaste != null) {
             val cur = prePaste.optString("text_after", "")
             if (cur.contains(expectFull)) {
@@ -1492,11 +1539,20 @@ object MikaCtl {
                 // 复审修复：paste→Ctrl+V 之间同样要回读确认。paste 部分落地
                 // （框里已有残字）时再 Ctrl+V 整段会叠字且 contains 误报；
                 // 回读实证零落地才放行 Ctrl+V，部分落地如实报错（密码框
-                // 基线 0 走清空恢复）。pasted==null 是桥不可用、paste 根本
-                // 没执行，Ctrl+V 是唯一路径，放行后靠下方终验兜底。
-                if (pasted != null) {
+                // 基线 0 走清空恢复）。回读为 null（桥超时）时状态未知——
+                // paste 可能已执行甚至被服务迟到执行——不放行 Ctrl+V；
+                // pasted 本身为 null（paste 动作桥超时）同理先回读再决定。
+                if (pasted == null) log("type: pasteFocused bridge timeout, verifying field state before Ctrl+V fallback")
+                run {
                     var afterPaste = bridgeInputAction(displayId, "focusedText")
-                    if (afterPaste != null && afterPaste.optBoolean("is_password") && afterPaste.optInt("text_after_len", -1) < 0) {
+                    if (afterPaste == null) {
+                        afterPaste = bridgeInputAction(displayId, "focusedText")
+                    }
+                    if (afterPaste == null) {
+                        log("type aborted: cannot read back field state after paste (bridge timeout), refusing Ctrl+V fallback")
+                        return errorJson("type failed: cannot verify field state after paste")
+                    }
+                    if (afterPaste.optBoolean("is_password") && afterPaste.optInt("text_after_len", -1) < 0) {
                         for (i in 0 until 3) {
                             Thread.sleep(300)
                             val retry = bridgeInputAction(displayId, "focusedText")
@@ -1506,12 +1562,14 @@ object MikaCtl {
                             }
                         }
                     }
-                    if (afterPaste != null && inputLanded(afterPaste, expectFull, pwBaseline)) {
+                    // 重试循环再赋值后智能转换失效，绑非空局部变量再用
+                    val ap = afterPaste ?: return errorJson("type failed: cannot verify field state after paste")
+                    if (inputLanded(ap, expectFull, pwBaseline)) {
                         scheduleClipRestore()
                         return okJson("displayId" to displayId, "method" to "a11y_paste", "chars" to text.length)
                     }
-                    if (afterPaste != null && afterPaste.optBoolean("is_password")) {
-                        val len = afterPaste.optInt("text_after_len", -1)
+                    if (ap.optBoolean("is_password")) {
+                        val len = ap.optInt("text_after_len", -1)
                         if (pwBaseline >= 0 && len > pwBaseline) {
                             if (pwBaseline == 0) return passwordClearRePaste(displayId, text)
                             log("type aborted: password partial paste with baseline=$pwBaseline len=$len, refusing Ctrl+V fallback")
@@ -1521,13 +1579,19 @@ object MikaCtl {
                             log("type aborted: password length unreadable after paste, refusing Ctrl+V fallback")
                             return errorJson("type failed: cannot verify password field state after paste")
                         }
-                        // len==pwBaseline：零落地实证，放行 Ctrl+V
-                    } else if (afterPaste != null) {
-                        val cur = afterPaste.optString("text_after", "")
+                        if (pwBaseline < 0 && len > 0) {
+                            // 复审修复：基线未知且框非空，分不清零落地与部分
+                            // 粘贴，部分粘贴检查不能被基线守卫跳过，拒绝回退。
+                            log("type aborted: password baseline unknown with len=$len after paste, refusing Ctrl+V fallback")
+                            return errorJson("type failed: cannot verify password field state after paste")
+                        }
+                        // len==pwBaseline（或基线未知且 len==0）：零落地实证，放行 Ctrl+V
+                    } else {
+                        val cur = ap.optString("text_after", "")
                         // 参考文本：输入前基线优先，其次 setText 后回读；
                         // 两者皆无时 paste 报 ok 却未整段落地按部分落地处理。
                         val ref = baselineText ?: prePaste?.optString("text_after")
-                        val partial = if (ref != null) cur != ref else pasted.optBoolean("ok") && cur.isNotEmpty()
+                        val partial = if (ref != null) cur != ref else pasted?.optBoolean("ok") == true && cur.isNotEmpty()
                         if (partial) {
                             log("type aborted: partial paste detected, refusing Ctrl+V fallback (curLen=${cur.length})")
                             return errorJson("type failed: partial text landed, refusing Ctrl+V fallback to avoid duplication")
@@ -1559,8 +1623,10 @@ object MikaCtl {
         return errorJson("type failed: text not landed in focused field")
     }
 
-    /** 密码框基线 0 部分落地恢复：清空后整段粘贴，扣基线验长（基线 0 时
-     *  即 len>=text.length）。只许基线 0 调用，清空不会毁用户已有文本。 */
+    /** 密码框基线 0 部分落地恢复：清空后整段粘贴，验长须恰为
+     *  text.length（复审修复：>= 会让「清空失败、旧残字+整段粘贴」
+     *  的超标长度误报成功；== 才证明框里只有本次整段文本）。
+     *  只许基线 0 调用，清空不会毁用户已有文本。 */
     private fun passwordClearRePaste(displayId: Int, text: String): String {
         log("password partial landing, clearing and re-pasting full text (chars=${text.length})")
         service.injectCtrlKey(displayId, KeyEvent.KEYCODE_A)
@@ -1571,9 +1637,13 @@ object MikaCtl {
             scheduleClipRestore()
             Thread.sleep(30)
             val repasted = bridgeInputAction(displayId, "pasteFocused")
-            if (inputLanded(repasted, text, 0)) {
-                scheduleClipRestore()
-                return okJson("displayId" to displayId, "method" to "password_recovery_paste", "chars" to text.length)
+            if (repasted != null && repasted.optBoolean("ok") && repasted.optString("code") == "ok") {
+                val len = repasted.optInt("text_after_len", -1)
+                if (len == text.length) {
+                    scheduleClipRestore()
+                    return okJson("displayId" to displayId, "method" to "password_recovery_paste", "chars" to text.length)
+                }
+                log("password recovery: repaste len=$len expected=${text.length}, clear may have failed, not reporting success")
             }
         }
         log("type failed: password recovery paste did not land displayId=$displayId chars=${text.length}")
