@@ -32,7 +32,13 @@ public class GlowView extends View {
     private static final double EDGE_LAP_S = 11.0;
     private static final float EDGE_SHARE = 0.13f;   // 光带占周长比例（规格 10%–16%）
     private static final float EDGE_LINE_DP = 3f;
-    private static final float EDGE_HALO_DP = 10f;
+    // 光晕（阶段五第 3 步小修）：不用 BlurMaskFilter。光圈窗为硬件加速 overlay
+    // （IslandService 未设 layer type、清单未关硬件加速），BlurMaskFilter 每帧
+    // 全屏模糊要走离屏渲染、各设备表现不一致；改宽描边低 alpha 三层叠画，
+    // 纯 STROKE 绘制全程硬件加速。参数（线宽 dp / 基础 alpha，实际 alpha 再乘 fade）：
+    // 外层 20dp/20、中层 13dp/36、内层 7dp/58，宽→窄依次画，核心 3dp 光带叠在其上。
+    private static final float[] EDGE_HALO_WIDTHS_DP = {20f, 13f, 7f};
+    private static final int[] EDGE_HALO_ALPHAS = {20, 36, 58};
     private static final int EDGE_SLICES = 28;       // 拖尾分段数（亮头→渐隐尾）
     private static final long EDGE_FRAME_MS = 33L;   // 30fps 上限
 
@@ -175,6 +181,7 @@ public class GlowView extends View {
     private final Path edgePath = new Path();
     private final PathMeasure edgeMeasure = new PathMeasure();
     private final Path slicePath = new Path();
+    private final Path tailPath = new Path();   // segment() 跨 0 点时的尾段，成员复用免每帧分配
     private final Paint edgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint haloPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private float edgeLength = 0f;
@@ -214,8 +221,7 @@ public class GlowView extends View {
         edgePaint.setStrokeWidth(EDGE_LINE_DP * density);
         haloPaint.setStyle(Paint.Style.STROKE);
         haloPaint.setStrokeCap(Paint.Cap.ROUND);
-        haloPaint.setStrokeWidth(EDGE_HALO_DP * density);
-        haloPaint.setMaskFilter(new BlurMaskFilter(EDGE_HALO_DP * density * 0.7f, BlurMaskFilter.Blur.NORMAL));
+        // 线宽/alpha 在 drawEdge 里逐层设置（见 EDGE_HALO_* 常量），不挂 MaskFilter。
         try {
             shader = new RuntimeShader(AGSL);
             shaderOk = true;
@@ -274,19 +280,22 @@ public class GlowView extends View {
         edgeLength = edgeMeasure.getLength();
     }
 
-    /** 沿边跑光一帧：亮头在前、拖尾渐隐，外加一层模糊光晕；暂停时停住变灰。 */
+    /** 沿边跑光一帧：亮头在前、拖尾渐隐，外加三层宽描边光晕；暂停时停住变灰。 */
     private void drawEdge(Canvas canvas, float fade) {
         if (edgeLength <= 0f) return;
         int color = paused ? EDGE_GREY : EDGE_COLOR;
         float head = (float) (edgePhase * edgeLength);
         float segLen = edgeLength * EDGE_SHARE;
         float slice = segLen / EDGE_SLICES;
-        // 光晕层：整段光带一次画，低透明度
+        // 光晕层：整段光带三层宽描边叠画（宽→窄、低→高 alpha），替代 BlurMaskFilter
         slicePath.reset();
         if (segment(head - segLen, head, slicePath)) {
             haloPaint.setColor(color);
-            haloPaint.setAlpha(Math.round(fade * 70));
-            canvas.drawPath(slicePath, haloPaint);
+            for (int i = 0; i < EDGE_HALO_WIDTHS_DP.length; i++) {
+                haloPaint.setStrokeWidth(EDGE_HALO_WIDTHS_DP[i] * density);
+                haloPaint.setAlpha(Math.round(fade * EDGE_HALO_ALPHAS[i]));
+                canvas.drawPath(slicePath, haloPaint);
+            }
         }
         // 核心层：逐段渐隐（尾→头 alpha 递增），亮头略提白
         for (int i = 0; i < EDGE_SLICES; i++) {
@@ -313,9 +322,9 @@ public class GlowView extends View {
             return edgeMeasure.getSegment(s, e, out, true);
         }
         boolean ok = edgeMeasure.getSegment(s, len, out, true);
-        Path tail = new Path();
-        ok |= edgeMeasure.getSegment(0f, e, tail, true);
-        out.addPath(tail);
+        tailPath.reset();
+        ok |= edgeMeasure.getSegment(0f, e, tailPath, true);
+        out.addPath(tailPath);
         return ok;
     }
 

@@ -35,6 +35,11 @@
   守护进程轮询执行（约 100ms），结果以单行 JSON 写回 `resp/`，
   客户端打印到 stdout，退出码 0=成功、1=失败（配方命令另有退出码，见「配方」）。
 - 截图、控件树、日志等产物都落在 `/data/local/tmp/mikaop/` 下。
+- 无电脑通道形态：App 侧拉起 tsnet 子进程（Go，`channel-tsnet/`），
+  手机作为尾网节点对外提供 HTTP 服务（`/cmd`、`/mcp`、`/file`、
+  `/pair`、`/config/*`）。HTTP 层把命令转给同一个守护进程执行，
+  鉴权（令牌分级、敏感禁区、暂停、限额）在 HTTP 层完成，
+  守护进程命令语义不变。App 进程负责入网、配对码显示与配置应用。
 
 直接调守护进程（一般不用，`tools/phone.sh` 已经包好）：
 
@@ -49,7 +54,7 @@ setsid sh -c "CLASSPATH=$APK app_process /system/bin $CTL daemon" \
 mikaop ping    # {"ok":true,"pid":12345,"displays":[]}
 ```
 
-两个坑先说清：
+两个坑：
 
 - 守护进程和客户端必须走 adbd 的 shell 上下文。用 root 的 `su 2000`
   拉不活守护进程（实测进程不存活且无报错）。
@@ -75,14 +80,13 @@ mikaop ping    # {"ok":true,"pid":12345,"displays":[]}
 | `shrink` | `<图片路径> [宽] [质量]` | 把已有图片瘦身成同名 `.jpg` |
 | `tap` | `<displayId> <x> <y>` | 点按 |
 | `swipe` | `<displayId> <x1> <y1> <x2> <y2> [时长ms]` | 滑动，默认 300ms |
-| `key` | `<displayId> <键名或keycode>` | back/home/enter/del/tab/esc/方向键/menu/search/space/power/recent 等 |
+| `key` | `<displayId> <键名或keycode>` | back/home/enter/del/tab/esc/up/down/left/right/center/menu/search/space/volume_up/volume_down/power/recent（另有别名 delete/escape/app_switch，大小写不敏感） |
 | `type` | `<displayId> <文字的UTF-8 Base64>` | 输入文字，结果 `method` 标明直输还是粘贴 |
 | `waitfor` | `<displayId> <目标JSON数组的Base64> <timeoutMs>` | 设备侧轮询控件树，任一目标文字子串命中即返回 |
 | `record` | `start\|stop\|status` | 录制经过守护进程的动作，草稿落 `record-draft.json` |
 | `recipe` | `run <配方文件名> [起始步] \| status` | 设备侧回放配方，见「配方」 |
 | `island` | `step <Base64文字> [glow on\|off] \| status \| glow \| show \| hide` | 岛的语义步骤与显隐，见「超级岛」 |
 | `pulse` | `<动作> [目标] [end]` | 主屏动作的岛短标脉冲，见「超级岛」 |
-| `play` | `<手机上的WAV路径>` | 播本地音频，见「语音播报」 |
 
 任意命令可带 `--step <Base64文字>`，顺带设定岛的语义标题（粘性，
 直到下一条带 `--step` 的命令替换）。
@@ -160,7 +164,6 @@ USB 插线自动识别唯一设备；无线调试先 `pair` 再 `connect`
 | `record start\|stop\|status` | 录制动作草稿 |
 | `step '步骤文字'` | 换岛语义步骤，建议 ≤9 字 |
 | `pulse <动作> [目标] [end]` | 主屏动作脉冲 |
-| `play <手机上音频路径>` | 语音播报 |
 | `down [--disconnect]` | 收尾：关虚拟屏 → 停守护进程（自动收岛）。默认不断 adb（下次 up 更快），`--disconnect` 才断开并忘掉记住的地址 |
 
 `tree` 的紧凑文本由同目录 `tools/tree-compact.py` 生成；
@@ -201,10 +204,14 @@ MCP（Model Context Protocol）Streamable HTTP 端点，JSON-RPC 2.0，
 结果语义：命令回执 JSON 原样进 `structuredContent`，文本内容
 给同一份 JSON；`tartop_tree` 另附控件树文本（`format=compact`
 默认，与 `phone.sh tree` 同口径的紧凑文本；`text` 全文、`json`
-结构化）；`tartop_screenshot` 另附图片内容（base64）。
+为文本内容里的 JSON 字符串，不是 structuredContent）；
+`tartop_screenshot` 另附图片内容（base64），画面未变时回执带
+`"unchanged":true`、图片附件仍回读上一张。开屏限额：每令牌
+至多 4 块、全局至多 8 块，超限报 `display_limit`。
 命令被拒（分级/禁区/守护进程报错）时 `isError=true`，错误码与
 `/cmd` 一致（`scope_denied` / `sensitive_app` /
-`not_display_owner` / `main_display_denied` 等）；附件回读失败
+`not_display_owner` / `display_limit` / `main_display_denied` /
+`foreground_unknown` 等）；附件回读失败
 （如回读时前台已切敏感应用、产物被删）同样 `isError=true`，
 不会拿 unavailable 文本冒充成功。参数错误与未知工具走
 JSON-RPC 错误 `-32602`。只读令牌调操控工具被拒，
@@ -223,11 +230,88 @@ JSON-RPC 错误 `-32602`。只读令牌调操控工具被拒，
 - `tartop_type` 只收单行文字：含换行直接 `-32602`，
   多行请分多次调用、行间 `tartop_key enter`；文字原文直传，
   不要自己做 Base64，以 `b64:` 开头的文字也按字面输入。
-- `tartop_waitfor` 的 `targets` 是字符串数组（任一子串命中即
-  返回）；`timeout_ms` 默认 15000，超过 300000 按 300000 钳制。
+- `tartop_waitfor` 的 `targets` 是非空字符串数组（任一子串命中
+  即返回，空数组或空字符串报错）；`timeout_ms` 默认 15000，
+  超过 300000 按 300000 钳制，负数 `-32602`，0 合法
+  （只查一轮、查不到立即超时）。超时回 `isError=true`，
+  先读树看现状再决定，不要原样重试。
+- `tartop_tap`/`tartop_swipe` 坐标为原始像素，范围 0–100000
+  （越界 `-32602`；该范围只是参数校验、不是屏尺寸，
+  点按坐标取 `tartop_tree` 的中心坐标）；
+  swipe `duration_ms` 默认 300，范围 0–10000。
+- `tartop_island` 的 `action` 只认 `step`/`status`/`show`/`hide`/
+  `glow`。`step`/`status` 必须带 `text`（原文直传，不要自己做
+  Base64）；`step` 可带 `on` 顺带开关光圈；`glow` 的 `on`
+  不给等于关；`on` 只对 `step`/`glow` 有意义，给
+  `status`/`show`/`hide` 会被忽略。`step` 文字是粘性的，
+  建议 ≤8 字。
 - `tartop_tree` 的 `format` 只认 `compact`/`text`/`json`。
+  定位用 compact 的中心坐标；要全字段时用 json 并解析
+  文本内容里的 JSON。
+- 带 `display_id` 的工具只认虚拟屏：传 0 时，读树/截图/点按/
+  滑动/输入/按键/启动/等待回 `main_display_denied`，
+  `top`/`close` 回守护进程的 `no such display: 0`。
+  主屏操作不经通道。`display_id` 缺失、非整数或为负数
+  一律 `-32602`。
+- `tartop_launch` 无论 `code` 为何都回 `isError=false`，
+  成败看 `structuredContent.code`（0=已启动，1=用户正在主屏用
+  该应用、未启动，2=无入口，3=出错，7=在另一虚拟屏被别的
+  任务用；MCP 路径拿不到 4/5/6/8）。
+  `tartop_tap`/`tartop_swipe`/`tartop_key` 同理看 `injected`
+  字段，并用读树或截图复核动作真的生效。
+- `tartop_key` 的 `key` 认键名（与守护进程命令节同一清单）
+  或数字 keycode。未知键名由守护进程报错（`isError=true`，
+  文案 `unknown key`），不是 `-32602`；数字 keycode 无效时
+  回执 `injected=false`，须读字段复核。
+- `tartop_screenshot` 的 `full=true` 回执没有 `width`/
+  `origWidth` 字段，全图坐标 1:1 使用；瘦身图坐标按
+  `origWidth/width` 换算回原始像素。刚开屏无帧时守护进程
+  等约 3 秒仍无帧回 `no frame yet`，稍等重试截图、
+  不要重开屏。
+- `tartop_shrink` 与 screenshot 的宽高/质量规则相同，但没有
+  `full`、没有 `unchanged`、不附图片，输出为同名换扩展名
+  `.jpg`（源本身是 .jpg 时原地覆盖）；`path` 不要带空格。
 - 同一虚拟屏的 tree/screenshot 调用在通道内串行执行，
   并发调用不会读到对方的树/图。
+
+## 配置 API（无电脑通道）
+
+界面壳有的每个设置，通道都有等价 API，Muse 问过用户后可直接改；
+壳与 API 改的是同一份配置（auth.json + ChannelConfig 偏好），互相同步。
+
+鉴权规则：
+
+- 读状态（`GET /config/status`、`GET /config/sensitive`）：任意有效令牌
+  可读，暂停时仍可读（供诊断）；首次配对前的引导期只回最小集
+  （无令牌 id/标签、无对端地址）。
+- 改配置需操控级令牌。引导期（从未配对成功且零令牌）只放行配对流程
+  必需的 control-plane 与 pair/open、pair/close；配对过一次后引导
+  窗口永久关闭，吊销全部令牌也不重开。
+- 暂停（`POST /config/pause`）验令牌但不查暂停态；暂停方向（关门）
+  远程可做，解除方向只许手机端（防操控令牌泄露后自开门），远程
+  解除一律拒绝。
+- 删敏感条目（`POST /config/sensitive/remove`）只许手机端，远程
+  一律拒绝；添加条目远程可做。
+- 配对码永远不经 API 返回：`/config/pair/open` 只让手机端生成并
+  显示码（通知 + 界面壳），Muse 引导用户看码后经 `POST /pair` 提交。
+
+| 接口 | 说明 |
+|---|---|
+| `GET /config/status` | 通道状态：入网、控制面、暂停态、令牌列表、App 侧状态（无障碍/电池等） |
+| `POST /config/control-plane` | 切控制面：官方扫码 / 自填 ControlURL（https，局域网/回环可 http）/ 厂商托管 |
+| `POST /config/pair/open` | 生成配对码（`scope` 为 control 或 read），码只在手机端显示 |
+| `POST /config/pair/close` | 关闭当前配对码 |
+| `POST /pair` | 提交配对码换令牌（暂停中仍可用，暂停不挡重新配对） |
+| `POST /config/pause` | 暂停通道；解除只许手机端 |
+| `POST /config/token/scope` | 改令牌级别 |
+| `POST /config/token/revoke` / `revoke-all` | 吊销令牌 |
+| `GET /config/sensitive` | 读敏感名单 |
+| `POST /config/sensitive/add` | 加敏感条目（删条目只许手机端） |
+
+控制面切换经 config-request.json 交给 App 侧执行（写偏好、重启
+子进程、托管模式领钥匙），App 应用后写 config-ack.json 回带请求
+序号才算应用成功；改完读 `/config/status` 确认，不要凭请求已发
+就断定生效。
 
 ## 配方
 
@@ -295,22 +379,6 @@ mikaop recipe status
 
 岛的布局、文案和时长参数都可能变，别依赖具体文字做判断。
 
-## 语音播报 play
-
-```sh
-phone.sh play /data/local/tmp/voice.wav
-# {"ok":true,"played":"...","durationMs":3264,"childExit":0}
-```
-
-- 只支持 PCM16 WAV。调用方负责转换并推到手机 `/data/local/tmp/`（644），
-  例如 `ffmpeg -i in.mp3 -ar 44100 -ac 1 -c:a pcm_s16le voice.wav`。
-  MediaPlayer 路线在 shell 身份下走不通，所以是 AudioTrack 直播 PCM。
-- 守护进程 fork 子进程播放并等其退出，子进程出问题不影响守护进程。
-- 音频走媒体路由：连蓝牙耳机走耳机，没连走扬声器。
-  「只在戴耳机时播」的判断由调用方做（查
-  `dumpsys bluetooth_manager` 的 A2DP Connected count > 0），
-  `play` 本身不判断、照播。
-
 ## 无障碍自愈
 
 读树依赖无障碍组件
@@ -356,6 +424,8 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 | `app/src/main/java/com/wangzan101/mika/a11y/` | 无障碍服务本体 |
 | `app/src/main/java/com/wangzan101/mika/capsule/` | 超级岛 |
 | `tools/phone.sh`、`tools/tree-compact.py` | 电脑侧入口 |
+| `channel-tsnet/` | 无电脑通道尾网 HTTP 服务（Go）：`main.go` 命令管线、`mcp.go` MCP 端点、`auth.go` 令牌分级、`config.go` 配置 API |
+| `app/src/main/java/com/wangzan101/mika/channel/` | 通道 App 侧：入网、配对、配置应用、敏感名单、壳界面 |
 | `recipes/run.py` | 电脑侧回放器（同步配方、触发、收日志） |
 | `skill/tartop-phone-control/` | 给 Muse 的技能包，改流程规矩改这里 |
 
@@ -372,14 +442,10 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 - 配方录制只覆盖虚拟屏动作；主屏动作不入账，也不能进配方。
 - 输入注入只支持虚拟屏；主屏靠 adbd `input` + `pulse`。
 - 守护进程回放配方期间是同步闭环，其他命令排队等它跑完。
-- 不一定需要 root，但要先有一条云端到手机的通道（root 用户可照
-  作者同款 TailMate+dropbear 方法；没 root 走常开电脑中继 +
-  Tailscale；手机 Tailscale 直连因 VPN 槽位被
-  代理占着，国内用户用不了；Cloudflare Tunnel 出站路线还没做），通道末端那台
-  机器再经 USB 或无线调试连 adb，
-  读树要无障碍权限，小窗预览要悬浮窗权限。纯手机端自助启用没做。
-  无电脑路线要三层齐了才成立：通道（CF Tunnel 出站）、手机上的
-  执行端点（接请求执行命令，过渡可用 Termux 里的 sshd，产品形态
-  内置命令桥）、shell 身份（无线调试配对拿，类似 Shizuku）。
-  只通隧道、没有后两层，云端请求到了手机也没人接。
+- 无电脑通道已建成并实测（阶段四有条件过关、阶段五第 1 步 MCP
+  全过）：官方扫码真实登录、解锁前凭据可用性、锁屏 8 小时长跑
+  三项留灰度试用补验，补验前不要向用户承诺这三项。托管端点
+  在线拨号验证同属灰度试用。adb 路线仍可用（root 同款已实测；
+  常开电脑中继的 phone.sh 已真机验证，无线调试配对与 USB 直连
+  未完整实测）。读树要无障碍权限，小窗预览要悬浮窗权限。
 - App 没有行为日志，也没有重复序列自动提示。主动学配方的判断在 Muse 一侧，靠技能包。

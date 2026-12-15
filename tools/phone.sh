@@ -16,9 +16,8 @@
 #   phone.sh waitfor <id> <超时ms> <目标文字...>  等任一文字出现（自动转）
 #   phone.sh recipe run <配方文件> [起始步] | recipe status   设备侧回放
 #   phone.sh record start|stop|status   录制动作草稿
-#   phone.sh step '步骤文字'        换岛语义步骤（≤9 字）
+#   phone.sh step '步骤文字'        换岛语义步骤（≤8 字）
 #   phone.sh pulse <动作> [目标] [end]   主屏动作脉冲（主屏注入前后包住）
-#   phone.sh play <手机上音频路径>  语音播报（文件放 /data/local/tmp/）
 #   phone.sh close <id>             关虚拟屏
 #   phone.sh down [--disconnect]    收尾：关虚拟屏 → 停守护进程（自动收岛）→ mode 切回 virtual
 #                                   （root 写得进 mode.txt 就生效，普通 shell 写不进则忽略）
@@ -175,12 +174,6 @@ case "${1:-}" in
     OUT="$(mika "pulse $NAME $TARGET $FIN")"
     echo "$OUT" | grep -q '"ok":true' || { echo "${OUT:-pulse 无输出（守护进程没在跑？先 phone.sh up）}"; exit 1; }
     echo "$OUT"
-    ;;
-  play)
-    PATH_ARG="${2:?需要音频文件路径（如 /data/local/tmp/voice.wav）}"
-    OUT="$(mika "play $PATH_ARG")"
-    echo "${OUT:-play 无输出（守护进程没在跑？先 phone.sh up）}"
-    echo "$OUT" | grep -q '"ok":true'
     ;;
   type)
     ID="${2:?需要 displayId}"; shift 2

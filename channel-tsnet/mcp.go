@@ -307,13 +307,13 @@ func init() {
 		},
 		{
 			Name:        "tartop_top",
-			Description: "查虚拟屏最上面的 Activity 与包名。只读。",
+			Description: "查虚拟屏最上面的 Activity 类全名与 taskId。只读。",
 			Schema:      objSchema(map[string]any{"display_id": dispProp()}, "display_id"),
 			build:       func(args map[string]any) ([]string, error) { return dispArgv("top", args) },
 		},
 		{
 			Name:        "tartop_tree",
-			Description: "读控件树（定位优先用它）。format=compact（默认）给带中心坐标的紧凑文本，与 phone.sh tree 同口径；text 给缩进全文；json 给结构化 JSON。密码框不输出文字。只读。",
+			Description: "读控件树（定位优先用它）。format=compact（默认）给带中心坐标的紧凑文本，与 phone.sh tree 同口径；text 给缩进全文；json 给控件树 JSON 原文（文本内容内，需自行解析；structuredContent 始终是守护进程回执）。密码框不输出文字。只读。",
 			Schema: objSchema(map[string]any{
 				"display_id": dispProp(),
 				"format":     map[string]any{"type": "string", "enum": []string{"compact", "text", "json"}, "description": "输出格式，默认 compact"},

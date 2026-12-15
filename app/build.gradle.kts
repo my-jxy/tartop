@@ -89,6 +89,10 @@ android {
     sourceSets.getByName("androidTest").assets.srcDir(rootProject.file("eval/tasks"))
 
     buildTypes {
+        // 发布包不可调试（发布清单核死项）：显式写死，不靠 AGP 默认。
+        getByName("release") {
+            isDebuggable = false
+        }
         // 真机验收时并排安装,保留发行版和用户数据;默认构建标识不变。
         if (providers.gradleProperty("devInstall").isPresent) getByName("debug") {
             applicationIdSuffix = ".dev"
