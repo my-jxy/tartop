@@ -128,6 +128,11 @@ class BootstrapService : Service() {
         // 进程被系统/装包直接杀掉不走 onDestroy，看门狗保持武装自恢复。
         if (!ChannelConfig.isEnabled(this)) {
             bridgeSend("watchdog-off")
+            // 复审修复：daemonAlive 是静态量，onDestroy 发 watchdog-off 时必须
+            // 同步清掉。否则同进程内关→开通道时首次 ping 成功但 daemonAlive
+            // 仍为 true，不走跃变重武装，看门狗保持解除（原问题在最常见
+            // 路径复现）。清掉后重开时首次 ping 成功必发 watchdog-on。
+            daemonAlive = false
         }
         log("service destroyed")
         super.onDestroy()

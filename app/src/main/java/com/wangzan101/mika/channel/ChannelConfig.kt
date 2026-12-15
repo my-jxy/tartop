@@ -20,8 +20,10 @@ object ChannelConfig {
     const val MODE_OFFICIAL = "official"
     const val MODE_CUSTOM = "custom"
     const val MODE_HOSTED = "hosted"
-    const val HOSTED_CONTROL_URL = "https://hs.mybb-jy.top"
-    const val PROVISION_URL = "https://prov.mybb-jy.top"
+    // 托管端点构建期注入（公开代码脱敏）：真实值在未入库的 local.properties
+    // 经 BuildConfig 注入，未注入时为 example.com 占位（托管模式不可用）。
+    val HOSTED_CONTROL_URL: String = com.wangzan101.mika.BuildConfig.HOSTED_CONTROL_URL
+    val PROVISION_URL: String = com.wangzan101.mika.BuildConfig.PROVISION_URL
 
     /** 阶段 0 定版默认：自建 headscale。正式化域名待发布前拍板，测试期由配对/测试入口写入。 */
     const val DEFAULT_CONTROL_URL = ""

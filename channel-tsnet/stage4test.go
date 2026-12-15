@@ -15,11 +15,52 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 
 	"tailscale.com/tsnet"
 )
+
+// localAuthEdit 模拟「手机端操作」：经 adb run-as 直接改 auth.json
+// （解除暂停、删敏感条目只许手机端，远程 API 一律 phone_only 拒绝）。
+func localAuthEdit(edit func(map[string]any)) error {
+	adb := os.Getenv("ADB")
+	if adb == "" {
+		home, _ := os.UserHomeDir()
+		adb = home + "/android-sdk/platform-tools/adb"
+	}
+	dev := os.Getenv("TS_DEVICE")
+	if dev == "" {
+		dev = "emulator-5554"
+	}
+	out, err := exec.Command(adb, "-s", dev, "exec-out", "run-as", "com.an.tartop", "cat", "files/channel/auth.json").Output()
+	if err != nil {
+		return fmt.Errorf("read auth.json: %w", err)
+	}
+	var st map[string]any
+	if err := json.Unmarshal(out, &st); err != nil {
+		return err
+	}
+	edit(st)
+	buf, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp("", "auth-*.json")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(buf); err != nil {
+		return err
+	}
+	tmp.Close()
+	if err := exec.Command(adb, "-s", dev, "push", tmp.Name(), "/data/local/tmp/auth-edit.json").Run(); err != nil {
+		return err
+	}
+	return exec.Command(adb, "-s", dev, "shell", "run-as", "com.an.tartop", "cp", "/data/local/tmp/auth-edit.json", "files/channel/auth.json").Run()
+}
 
 type s4client struct {
 	c      *http.Client
@@ -275,7 +316,9 @@ func runStage4Test(srv *tsnet.Server) {
 	d.check("s1_file_own_tree_ok", code == 200, fmt.Sprintf("code=%d", code))
 	code, out = d.req("GET", "/file?name=shot-0.jpg", nil, true)
 	d.check("s1_file_main_shot_denied", code == 403, fmt.Sprintf("code=%d err=%v", code, out["error"]))
-	code, out = d.cmd("tap", disp, "540", "1200")
+	// 点设置页顶部搜索栏（可编辑框），后续 type 才有落点；
+	// 旧坐标 540,1200 落在设置列表行上，开子页后无可编辑框，f3 必然失败。
+	code, out = d.cmd("tap", disp, "540", "530")
 	d.check("cmd_tap_control", code == 200 && out["injected"] == true, fmt.Sprintf("code=%d injected=%v", code, out["injected"]))
 	// F3：type 带空格多词文本应完整接受（效果由 tree 回读验证）
 	code, out = d.cmd("type", disp, "hello", "world", "test")
@@ -329,8 +372,11 @@ func runStage4Test(srv *tsnet.Server) {
 	// 敏感名单 GET 与配置类端点一致走 allowPaused：暂停态仍可读名单
 	code, _ = d.reqAdmin("GET", "/config/sensitive", nil)
 	d.check("sensitive_get_paused_ok", code == 200, fmt.Sprintf("code=%d", code))
-	code, _ = d.reqAdmin("POST", "/config/pause", map[string]any{"paused": false})
-	d.check("pause_cleared", code == 200, fmt.Sprintf("code=%d", code))
+	// 解除暂停只许手机端：远程一律 403 phone_only，再经 adb 模拟手机端解除
+	code, out = d.reqAdmin("POST", "/config/pause", map[string]any{"paused": false})
+	d.check("pause_unpause_phone_only", code == 403 && out["error"] == "phone_only", fmt.Sprintf("code=%d err=%v", code, out["error"]))
+	err := localAuthEdit(func(st map[string]any) { st["paused"] = false })
+	d.check("pause_cleared", err == nil, fmt.Sprintf("local edit err=%v", err))
 	code, _ = d.cmd("ping")
 	d.check("resumed_ping", code == 200, fmt.Sprintf("code=%d", code))
 
@@ -355,6 +401,11 @@ func runStage4Test(srv *tsnet.Server) {
 	d.reqAdmin("POST", "/config/sensitive/add", map[string]any{
 		"pkg": "com.miui.securitycenter", "name": "设置（验收临时）", "group": "验收",
 	})
+	// f3 在设置搜索框输入后前台是 settings.intelligence 的搜索界面,
+	// tree 拒绝按前台包判定,该包也入名单(2026-12-15 run5 实证)
+	d.reqAdmin("POST", "/config/sensitive/add", map[string]any{
+		"pkg": "com.google.android.settings.intelligence", "name": "设置搜索（验收临时）", "group": "验收",
+	})
 	d.check("sensitive_add", code == 200, fmt.Sprintf("code=%d", code))
 	code, out = d.cmd("launch", disp, "com.android.settings")
 	d.check("sensitive_launch_denied", code == 403 && out["error"] == "sensitive_app", fmt.Sprintf("code=%d err=%v", code, out["error"]))
@@ -363,9 +414,36 @@ func runStage4Test(srv *tsnet.Server) {
 	d.check("s1_sensitive_tree_denied", code == 403 && out["error"] == "sensitive_app", fmt.Sprintf("code=%d err=%v", code, out["error"]))
 	code, out = d.req("GET", "/file?name=tree-"+disp+".json", nil, true)
 	d.check("s1_sensitive_file_denied", code == 403, fmt.Sprintf("code=%d err=%v", code, out["error"]))
-	code, _ = d.reqAdmin("POST", "/config/sensitive/remove", map[string]any{"pkg": "com.android.settings"})
-	d.reqAdmin("POST", "/config/sensitive/remove", map[string]any{"pkg": "com.miui.securitycenter"})
-	d.check("sensitive_remove", code == 200, fmt.Sprintf("code=%d", code))
+	// 删敏感条目只许手机端：远程一律 403 phone_only，再经 adb 模拟手机端删除
+	code, out = d.reqAdmin("POST", "/config/sensitive/remove", map[string]any{"pkg": "com.android.settings"})
+	d.check("sensitive_remove_phone_only", code == 403 && out["error"] == "phone_only", fmt.Sprintf("code=%d err=%v", code, out["error"]))
+	err = localAuthEdit(func(st map[string]any) {
+		drop := map[string]bool{"com.android.settings": true, "com.miui.securitycenter": true, "com.google.android.settings.intelligence": true}
+		kept := []any{}
+		if list, ok := st["sensitive"].([]any); ok {
+			for _, ev := range list {
+				if em, ok := ev.(map[string]any); ok && drop[fmt.Sprint(em["pkg"])] {
+					continue
+				}
+				kept = append(kept, ev)
+			}
+		}
+		st["sensitive"] = kept
+		removed, _ := st["sensitiveRemoved"].([]any)
+		for p := range drop {
+			found := false
+			for _, r := range removed {
+				if fmt.Sprint(r) == p {
+					found = true
+				}
+			}
+			if !found {
+				removed = append(removed, p)
+			}
+		}
+		st["sensitiveRemoved"] = removed
+	})
+	d.check("sensitive_remove", err == nil, fmt.Sprintf("local edit err=%v", err))
 	code, _ = d.cmd("launch", disp, "com.android.settings")
 	d.check("sensitive_removed_launch_ok", code == 200, fmt.Sprintf("code=%d", code))
 	// 上面把默认别名包一并移除了：加回默认条目并确认拒绝恢复、名单回默认态

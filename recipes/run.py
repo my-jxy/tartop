@@ -124,7 +124,11 @@ def fetch_tree(display):
         os.remove(path)
     except FileNotFoundError:
         pass
-    p = subprocess.run([PHONE_SH, "tree", str(display)], capture_output=True, text=True, timeout=60)
+    try:
+        p = subprocess.run([PHONE_SH, "tree", str(display)], capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        # 复审修复：超时统一转 MikaError 停步（仍零点按），不 traceback 退出
+        raise MikaError("读树失败(phone.sh tree 超时 60s)")
     dur = int((time.time() - t) * 1000)
     acct["calls"] += 1
     acct["tree"] += dur

@@ -9,7 +9,10 @@ package main
 //   - 改配置：需操控级令牌。引导期（从未配对成功且零令牌）只放行配对流程必需的
 //     control-plane 与 pair/open、pair/close；配对过一次后引导窗口永久关闭，
 //     吊销全部令牌也不重开（S2 修复，见 authState.PairedOnce）。
-//   - 暂停解除（/config/pause）验令牌但不查暂停态，否则暂停后无法经 API 解除（F1）。
+//   - 暂停（/config/pause）验令牌但不查暂停态；暂停方向（关门）远程可做，
+//     解除方向只许手机端（2026-12-15 产品决定：防操控令牌泄露后自开门）。
+//   - 删敏感条目（/config/sensitive/remove）只许手机端，远程一律拒绝；
+//     添加条目远程可做（加禁区是安全方向）。
 //   - 配对码永远不经 API 返回：/config/pair/open 只让手机端生成并显示码
 //     （通知 + 界面壳），Muse 引导用户看码后经 /pair 提交。
 //
@@ -340,6 +343,15 @@ func handleConfigPause(w http.ResponseWriter, r *http.Request) {
 		writeJSONErr(w, http.StatusBadRequest, "bad_json", nil)
 		return
 	}
+	// 产品决定（2026-12-15）：解除暂停只许手机端。远程令牌调解除一律拒绝，
+	// 远程 Muse 应转告用户去手机壳界面点「解除暂停」。暂停方向远程可做。
+	if !req.Paused {
+		recordActivity("config", "远程解除暂停被拒（phone_only）", tok, http.StatusForbidden)
+		writeJSONErr(w, http.StatusForbidden, "phone_only", map[string]any{
+			"detail": "解除暂停只许在手机端操作：请在手机上打开挞控，在通道页点「解除暂停」。这是防操控令牌泄露后自开门的设计，远程无法代劳。",
+		})
+		return
+	}
 	err := mutateAuth(func(st *authState) error {
 		st.Paused = req.Paused
 		return nil
@@ -538,56 +550,13 @@ func handleConfigSensitiveRemove(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var req struct {
-		Pkg string `json:"pkg"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil || req.Pkg == "" {
-		writeJSONErr(w, http.StatusBadRequest, "bad_request", map[string]any{"detail": "need pkg"})
-		return
-	}
-	found := false
-	err := mutateAuth(func(st *authState) error {
-		if st.Sensitive == nil {
-			st.Sensitive = append([]sensitiveEntry{}, defaultSensitiveEntries...)
-		}
-		kept := st.Sensitive[:0]
-		for _, e := range st.Sensitive {
-			if e.Pkg == req.Pkg {
-				found = true
-				continue
-			}
-			kept = append(kept, e)
-		}
-		st.Sensitive = kept
-		// 默认条目被主动移除时记账，默认表合并时不加回。
-		if found {
-			for _, e := range defaultSensitiveEntries {
-				if e.Pkg == req.Pkg {
-					already := false
-					for _, p := range st.SensitiveRemoved {
-						if p == req.Pkg {
-							already = true
-						}
-					}
-					if !already {
-						st.SensitiveRemoved = append(st.SensitiveRemoved, req.Pkg)
-					}
-				}
-			}
-		}
-		return nil
+	// 产品决定（2026-12-15）：删敏感条目只许手机端。远程令牌一律拒绝，
+	// 远程 Muse 应转告用户去手机壳界面删。壳本机走 ChannelAuth 直写，
+	// 不经此接口，不受影响。
+	recordActivity("config", "远程删敏感条目被拒（phone_only）", tok, http.StatusForbidden)
+	writeJSONErr(w, http.StatusForbidden, "phone_only", map[string]any{
+		"detail": "删除敏感名单条目只许在手机端操作：请在手机上打开挞控，在敏感名单页删除。这是防操控令牌泄露后拆禁区的设计，远程无法代劳。",
 	})
-	if err == nil && found {
-		writeSensitiveGuardFile()
-	}
-	if err != nil {
-		writeJSONErr(w, http.StatusServiceUnavailable, "auth_save_failed", nil)
-		return
-	}
-	if !found {
-		writeJSONErr(w, http.StatusNotFound, "not_in_list", nil)
-		return
-	}
-	recordActivity("config", "禁区删 "+req.Pkg, tok, http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "sensitive": sensitiveList()})
+	// 远程删除入口已关闭（壳侧删除走 ChannelAuth 同口径记账：
+	// removeSensitive 记 sensitive_removed 并刷新 sensitive-guard.txt）。
 }

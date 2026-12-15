@@ -167,8 +167,9 @@ public class IslandService extends Service {
         String action = intent != null ? intent.getAction() : null;
         if (ACTION_HIDE.equals(action)) {
             working = false;
+            // 复审修复：会话恢复靠此落盘，进程被杀正是恢复场景，apply 异步可能丢，改 commit 同步写
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                .putBoolean(KEY_WORKING, false).apply();
+                .putBoolean(KEY_WORKING, false).commit();
             mainHandler.removeCallbacks(shortRevert);
             lastShort = null;
             shortUntil = 0L;
@@ -266,7 +267,7 @@ public class IslandService extends Service {
         }
         working = true;
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-            .putBoolean(KEY_WORKING, true).putString(KEY_TEXT, lastText).apply();
+            .putBoolean(KEY_WORKING, true).putString(KEY_TEXT, lastText).commit();
         if (intent != null && intent.hasExtra("glow")) {
             glowEnabled = intent.getBooleanExtra("glow", false);
             glowSession = glowEnabled; // 显式 glow=true 才算本会话打开光圈窗

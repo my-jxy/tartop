@@ -171,13 +171,13 @@ object HostedProvision {
         val host = u.host.lowercase()
         if (!isValidHostname(host)) return "bad hostname"
         // 托管域名为构建注入占位（example.com 系）时无从比对真实白名单，
-        // 格式合法即可（Chunk B-9 口径）；正式构建走下方白名单。
+        // 格式合法即可；注入真实值构建走下方确切主机白名单。
         val hostedHost = hostOf(ChannelConfig.HOSTED_CONTROL_URL)
         if (isPlaceholderHost(hostedHost)) return null
+        // 复审修复：只认注入的确切主机，与 Go 侧 validProvisionBase/
+        // validControlURL 同口径，不再放行同父域任意子域。
         val exact = setOf(hostedHost, hostOf(ChannelConfig.PROVISION_URL))
         if (host in exact) return null
-        val parents = exact.mapNotNull { it.substringAfter('.', "").ifEmpty { null } }.toSet()
-        if (parents.any { host.endsWith(".$it") }) return null
         return "host not in hosted whitelist"
     }
 

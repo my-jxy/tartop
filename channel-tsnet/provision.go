@@ -35,10 +35,12 @@ import (
 // HOSTED_PAIR_TTL_MS 对齐）；本客户端只按 code_hash 换一次性钥匙，
 // 不放宽上述口径。
 
-const (
-	hostedProvisionHost = "prov.mybb-jy.top"
-	hostedControlHost   = "hs.mybb-jy.top"
-	hostedControlURL    = "https://hs.mybb-jy.top"
+// 托管端点构建期注入（公开代码脱敏）：真实值经 -ldflags -X 注入，
+// 未注入时为 example.com 占位（托管模式不可用）。注入命令见 README。
+var (
+	hostedProvisionHost = "prov.example.com"
+	hostedControlHost   = "hs.example.com"
+	hostedControlURL    = "https://hs.example.com"
 )
 
 // isLocalHost 判断主机名是否为本机/局域网（本地开发联调放行 http 用）。
@@ -96,7 +98,7 @@ func runProvision() {
 		}
 		os.Exit(1)
 	}
-	base := env("TS_PROVISION_URL", "https://prov.mybb-jy.top")
+	base := env("TS_PROVISION_URL", "https://"+hostedProvisionHost)
 	if !validProvisionBase(base) {
 		fail("untrusted provision url")
 	}

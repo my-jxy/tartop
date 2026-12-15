@@ -103,8 +103,14 @@ class AdbConnection private constructor(
                         }
                     }
                     AdbMessage.WRTE -> if (s != null) {
-                        s.incoming.put(m.data)
-                        send(AdbMessage(AdbMessage.OKAY, s.localId, s.remoteId))
+                        // 队列满=消费方停读或对端异常：关流并停连接，不阻塞读循环堆积内存
+                        if (!s.incoming.offer(m.data)) {
+                            s.remoteClosed()
+                            streams.remove(s.localId)
+                            send(AdbMessage(AdbMessage.CLSE, s.localId, s.remoteId))
+                        } else {
+                            send(AdbMessage(AdbMessage.OKAY, s.localId, s.remoteId))
+                        }
                     }
                     AdbMessage.CLSE -> if (s != null) {
                         streams.remove(s.localId)
@@ -125,17 +131,30 @@ class AdbConnection private constructor(
         @Volatile internal var remoteId = 0
         internal val opened = CompletableFuture<Boolean>()
         internal val acks = Semaphore(0)
-        internal val incoming = LinkedBlockingQueue<ByteArray>()
+        // 复审修复：队列有界。adbd 异常狂发 WRTE 而消费方停读时，无界队列
+        // 会把守护进程内存吃光；满时读循环关流报错，不静默堆积。
+        internal val incoming = LinkedBlockingQueue<ByteArray>(INCOMING_CAPACITY)
         @Volatile private var remoteGone = false
         @Volatile private var localClosed = false
 
         fun read(): ByteArray? {
-            val b = incoming.take()
-            if (b === EOF) {
-                incoming.put(EOF)
-                return null
+            // 复审修复：读带超时。分片 poll 检查流/连接关闭，空闲超过
+            // READ_IDLE_TIMEOUT_MS 抛 IOException，不再永久阻塞在 take()。
+            val deadline = System.currentTimeMillis() + READ_IDLE_TIMEOUT_MS
+            while (true) {
+                val b = incoming.poll(READ_POLL_MS, TimeUnit.MILLISECONDS)
+                if (b != null) {
+                    if (b === EOF) {
+                        incoming.offer(EOF)
+                        return null
+                    }
+                    return b
+                }
+                if (remoteGone || localClosed || closed) return null
+                if (System.currentTimeMillis() > deadline) {
+                    throw IOException("adb stream read idle timeout (${READ_IDLE_TIMEOUT_MS}ms)")
+                }
             }
-            return b
         }
 
         /** 读到对方关闭为止。 */
@@ -182,7 +201,9 @@ class AdbConnection private constructor(
             remoteGone = true
             opened.complete(false)
             acks.release()
-            incoming.put(EOF)
+            // 队列有界后 put 可能阻塞关流路径：清掉积压再放 EOF
+            incoming.clear()
+            incoming.offer(EOF)
         }
 
         override fun close() {
@@ -196,6 +217,12 @@ class AdbConnection private constructor(
 
     companion object {
         private val EOF = ByteArray(0)
+        // 复审修复常数：入站队列 128 包（每包 ≤256KB，上限约 32MB）；
+        // 读空闲上限 120s（守护进程命令均为短命令，120s 无数据视为半死连接）；
+        // poll 分片 1s 检查关闭标志。soTimeout 与读空闲上限同值。
+        private const val INCOMING_CAPACITY = 128
+        private const val READ_IDLE_TIMEOUT_MS = 120_000L
+        private const val READ_POLL_MS = 1_000L
         private val HOST_BANNER = "host::\u0000".toByteArray(Charsets.US_ASCII)
 
         /**
@@ -307,7 +334,9 @@ class AdbConnection private constructor(
         }
 
         private fun finish(socket: Socket, input: DataInputStream, out: OutputStream, cnxn: AdbMessage, timeoutMs: Int): AdbConnection {
-            socket.soTimeout = 0
+            // 复审修复：soTimeout 非 0。连接空闲超时后读循环退出关连接，
+            // 不让半死连接永久挂住守护进程。取与读空闲上限协调的保守值。
+            socket.soTimeout = READ_IDLE_TIMEOUT_MS.toInt()
             val banner = cnxn.data.toString(Charsets.UTF_8).trimEnd('\u0000')
             val maxData = if (cnxn.arg1 in 1..AdbMessage.MAX_PAYLOAD) cnxn.arg1 else 4096
             return AdbConnection(socket, input, out, banner, cnxn.arg0, maxData, timeoutMs)

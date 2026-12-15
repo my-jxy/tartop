@@ -272,6 +272,13 @@ object TreeBridge {
         val ok = when (action) {
             "pasteFocused" -> node.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_PASTE)
             "setTextFocused" -> {
+                // 复审修复：密码框跳过 setText。node.text 是圆点串，拼接写回
+                // 会变成字面「•••新文本」或整段覆盖已有密码，且回读无法验
+                // 落地。返回 password_skip_settext 让守护进程改走粘贴路。
+                if (isPassword) {
+                    Log.i(TAG, "input action skipped: action=$action code=password_skip_settext")
+                    return inputResult(displayId, requestId, action, ok = false, code = "password_skip_settext", textAfter = null, isPassword = true)
+                }
                 val current = node.text?.toString() ?: ""
                 val selStart = node.textSelectionStart
                 val selEnd = node.textSelectionEnd
@@ -322,7 +329,10 @@ object TreeBridge {
             put("action", JsonPrimitive(action))
             put("ok", JsonPrimitive(ok))
             put("is_password", JsonPrimitive(isPassword))
-            if (textAfter != null) put("text_after", JsonPrimitive(textAfter))
+            // 复审修复：密码框不回传 text_after 明文（圆点串也不回），只给长度；
+            // 非密码框 text_after 是落地证据，守护进程读完即擦除结果文件（见 MikaCtl）。
+            if (textAfter != null && !isPassword) put("text_after", JsonPrimitive(textAfter))
+            if (textAfter != null) put("text_after_len", JsonPrimitive(textAfter.length))
             if (bounds != null) put("bounds", JsonArray(bounds.map { JsonPrimitive(it) }))
             put("windows", JsonArray(emptyList()))
         },

@@ -263,7 +263,8 @@ object ChannelAuth {
             st.put("sensitive", kept)
             // 默认条目被主动移除时记账（与 Go config.go 同口径，Chunk B-4）：
             // 此前壳删默认条目不记账，Go loadAuth 合并默认表时把条目加回（复活）。
-            // 删除只许手机端（壳本路径）；API 侧只许添加由 Go 侧落实。
+            // 删除只许手机端（壳本路径）；Go 侧 /config/sensitive/remove 对远程
+            // 令牌一律回 phone_only 拒绝（2026-12-15 产品决定），API 侧只许添加。
             if (found && SensitiveApps.entries.any { it.pkg == pkg }) {
                 val removed = removedSet(st).toMutableSet()
                 removed.add(pkg)
@@ -286,9 +287,13 @@ object ChannelAuth {
             val ext = ctx.getExternalFilesDir(null) ?: return
             val dir = File(ext, "mikaop-bridge").apply { mkdirs() }
             val names = sensitiveEntries(ctx).map { it.pkg }
-            val tmp = File(dir, "sensitive-guard.txt.tmp")
+            // 复审修复：tmp 名带进程标识防与 Go 并发写互覆，改名结果要查
+            val tmp = File(dir, "sensitive-guard.txt.app-${android.os.Process.myPid()}.tmp")
             tmp.writeText(names.joinToString("\n") + "\n")
-            tmp.renameTo(File(dir, "sensitive-guard.txt"))
+            if (!tmp.renameTo(File(dir, "sensitive-guard.txt"))) {
+                android.util.Log.w("ChannelAuth", "sensitive guard rename failed")
+                tmp.delete()
+            }
         } catch (e: Exception) {
             android.util.Log.w("ChannelAuth", "sensitive guard write: ${e.message}")
         }

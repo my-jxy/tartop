@@ -92,6 +92,9 @@ object MikaCtl {
     private const val RAW_CAPTURE_MAX_BYTES = 128 * 1024 * 1024
     // 配方内一切等待的钳制上限(与 waitfor 命令同口径):配方写再大的 timeoutMs/postMs 也只等这么久。
     private const val RECIPE_WAIT_MAX_MS = 300_000L
+    // 复审修复：配方总时长上限。单项等待已钳制，但步数×单项仍可占单线程
+    // 守护进程数小时；总时长超限在步间停步报错（退出码 1），不静默跑下去。
+    private const val RECIPE_TOTAL_MAX_MS = 1_800_000L
     @Volatile private var previewRunning = true
     @Volatile private var previewFinalClosed = false
     @Volatile private var appPackage: String? = null
@@ -1164,8 +1167,11 @@ object MikaCtl {
             bridge.mkdirs()
             val reqFile = File(bridge, "tree-request.json")
             writeTextAtomic(reqFile, req.toString(), "tree")
-            reqFile.setReadable(true, false)
-            reqFile.setWritable(true, false)
+            // 复审修复：请求含输入文本明文，不再全局可读。桥目录在 App 专属
+            // 外部目录，shell 写、App 进程读；属主独占在 FUSE 模拟存储上对
+            // 同目录访问不构成障碍（模拟器已验桥路通），全局可读位去掉。
+            reqFile.setReadable(true, true)
+            reqFile.setWritable(true, true)
         }.onFailure { return null }
         val resultFile = File(bridge, "tree-$displayId.json")
         val deadline = System.currentTimeMillis() + 4000
@@ -1173,7 +1179,16 @@ object MikaCtl {
             val raw = runCatching { resultFile.readText() }.getOrNull()
             if (raw != null && raw.contains(requestId)) {
                 val json = runCatching { JSONObject(raw) }.getOrNull()
-                if (json != null && json.optString("request_id") == requestId) return json
+                if (json != null && json.optString("request_id") == requestId) {
+                    // 复审修复：结果文件含 text_after 落地证据，读完即擦除明文，
+                    // 不让输入文本在桥文件里持久留存。擦除失败不影响本次结果。
+                    runCatching {
+                        val redacted = JSONObject(raw)
+                        redacted.remove("text_after")
+                        resultFile.writeText(redacted.toString())
+                    }
+                    return json
+                }
             }
             Thread.sleep(15)
         }
@@ -1181,10 +1196,17 @@ object MikaCtl {
         return null
     }
 
-    /** 落地判定:焦点框文本包含期望文本;密码框文本不可读时以动作 ok 为准,不做文本判定。 */
+    /** 落地判定:焦点框文本包含期望文本;密码框文本不可读,以动作 ok 且
+     *  code=ok 且回读长度≥期望长度为准(setText 对密码框已跳过并回
+     *  password_skip_settext;只看 ok 会把「按键前缀没落地、只粘了后半段」
+     *  误判成功——2026-12-15 真机 Wi-Fi 密码框实证 11 字只落 8 字)。 */
     private fun inputLanded(result: JSONObject?, expected: String): Boolean {
         if (result == null) return false
-        if (result.optBoolean("is_password")) return result.optBoolean("ok")
+        if (result.optBoolean("is_password")) {
+            if (!result.optBoolean("ok") || result.optString("code") != "ok") return false
+            val len = result.optInt("text_after_len", -1)
+            return len < 0 || len >= expected.length
+        }
         val after = result.optString("text_after", "")
         return after.contains(expected)
     }
@@ -1198,9 +1220,14 @@ object MikaCtl {
         // 搜索框实证:点按没拿到焦点,keys 报投递成功但文字没落地)。
         // 桥能确认无焦点时先经无障碍给可编辑节点上焦点再输入。
         val focusCheck = bridgeInputAction(displayId, "focusedText")
+        // 密码框基线长度：输入前框内已有长度（-1=未知/非密码框）。
+        // 部分落地恢复只在基线为 0 时做（清空重粘不会毁用户已有文本）。
+        var pwBaseline = if (focusCheck?.optBoolean("is_password") == true) focusCheck.optInt("text_after_len", -1) else -1
         if (focusCheck != null && focusCheck.optString("code") == "no_focused_input") {
             val focused = bridgeInputAction(displayId, "focusEditable")
-            log("type: focusEditable ok=${focused?.optBoolean("ok")} result=${focused?.toString()?.take(300)}")
+            // 复审修复：只记 ok/code/文本长度，不记结果 JSON 原文（含 text_after 焦点框文本）
+            log("type: focusEditable ok=${focused?.optBoolean("ok")} code=${focused?.optString("code")} textAfterLen=${focused?.optInt("text_after_len", -1)}")
+            if (focused?.optBoolean("is_password") == true) pwBaseline = focused.optInt("text_after_len", -1)
             if (focused != null && !focused.optBoolean("ok")) {
                 // 无障碍 FOCUS/CLICK 没把焦点注册上时(SearchView 实测),
                 // 按可编辑节点坐标真点一次,输入焦点走触摸路落地
@@ -1218,6 +1245,7 @@ object MikaCtl {
         // 整段重粘会把前缀打两遍;只粘未输入的后半段。typed=0 时粘整段。
         var pasteText = text
         var replaceAll = false
+        var expectFull = text
         if (text.all { it.code in 0x20..0x7E } && taskId >= 0 && pkg != null) {
             val typed = service.sendAsciiTextCounted(displayId, taskId, pkg, text)
             if (typed == text.length) {
@@ -1229,8 +1257,14 @@ object MikaCtl {
                 }
                 log("ascii keys dispatched but not landed, falling back to paste/setText")
                 replaceAll = true
+                // 全投递未落地：框里没有这段文本，后续整段设文本/粘贴，
+                // 不能按 typed 切后半段（切完是空串，等于什么都不补）。
+                pasteText = text
             }
-            if (typed > 0) pasteText = text.substring(typed)
+            if (typed in 1 until text.length) pasteText = text.substring(typed)
+            // 复审修复：部分投递（typed 在 1..len-1）落地判定验全文而非后半段，
+            // 前缀吞字时 contains(后半段) 会误报成功。
+            if (typed in 1 until text.length) expectFull = text
             log("ascii keys typed $typed/${text.length}, pasting remaining ${pasteText.length}")
         }
         // 非 ASCII(中文等)与 ASCII 补粘:剪贴板置好后依次试无障碍粘贴、
@@ -1248,8 +1282,25 @@ object MikaCtl {
         // 再剪贴板粘贴,最后 Ctrl+V。
         // ASCII 直输丢字时框里留残字:整段替换而非追加,免得叠成 rmetrimet
         val setText = bridgeInputAction(displayId, "setTextFocused", pasteText, replace = replaceAll)
-        if (inputLanded(setText, pasteText)) {
+        if (inputLanded(setText, expectFull)) {
             return okJson("displayId" to displayId, "method" to "a11y_settext", "chars" to text.length)
+        }
+        // 复审修复：回退粘贴前确认零落地。setText 部分落地（框里已有残字）
+        // 时再整段粘贴会叠字且 contains 误报成功；先回读框内文本，
+        // 有残字且未整段落地时不再回退，如实报错让调用方处理。
+        val prePaste = bridgeInputAction(displayId, "focusedText")
+        if (prePaste != null && !prePaste.optBoolean("is_password")) {
+            val cur = prePaste.optString("text_after", "")
+            // setText 报 ok 却未整段落地=部分落地；replaceAll 时框里残字同理。
+            // setText 明确失败（ok=false）时框内是用户原有文本，粘贴追加安全。
+            val partialRisk = replaceAll || (setText?.optBoolean("ok") == true)
+            if (partialRisk && cur.isNotEmpty() && !cur.contains(expectFull)) {
+                log("type aborted: partial landing detected, not falling back to paste (curLen=${cur.length})")
+                return errorJson("type failed: partial text landed, refusing paste fallback to avoid duplication")
+            }
+            if (cur.contains(expectFull)) {
+                return okJson("displayId" to displayId, "method" to "a11y_settext", "chars" to text.length)
+            }
         }
         val set = service.setClipText(pasteText)
         if (set == 0) {
@@ -1257,7 +1308,7 @@ object MikaCtl {
             Thread.sleep(30)
             if (!replaceAll) {
                 val pasted = bridgeInputAction(displayId, "pasteFocused")
-                if (inputLanded(pasted, pasteText)) {
+                if (inputLanded(pasted, expectFull)) {
                     scheduleClipRestore()
                     return okJson("displayId" to displayId, "method" to "a11y_paste", "chars" to text.length)
                 }
@@ -1274,8 +1325,26 @@ object MikaCtl {
             // 桥不可用时无法验落地,退回旧口径报投递结果,不假装验过
             return okJson("displayId" to displayId, "method" to "paste_unverified", "code" to paste, "chars" to text.length)
         }
-        if (inputLanded(check, pasteText)) {
+        if (inputLanded(check, expectFull)) {
             return okJson("displayId" to displayId, "method" to "paste", "code" to paste, "chars" to text.length)
+        }
+        // 密码框部分落地恢复：基线为 0 时清空（Ctrl+A+Delete）后整段粘贴再验长，
+        // 避免「前缀没落地只剩后半段」被报失败后调用方重打叠字。
+        if (check.optBoolean("is_password") && pwBaseline == 0) {
+            log("password partial landing (len=${check.optInt("text_after_len", -1)}/${text.length}), clearing and re-pasting full text")
+            service.injectCtrlKey(displayId, KeyEvent.KEYCODE_A)
+            Thread.sleep(80)
+            service.injectKey(displayId, KeyEvent.KEYCODE_DEL)
+            Thread.sleep(80)
+            if (service.setClipText(text) == 0) {
+                scheduleClipRestore()
+                Thread.sleep(30)
+                val repasted = bridgeInputAction(displayId, "pasteFocused")
+                if (repasted != null && repasted.optInt("text_after_len", -1) == text.length) {
+                    scheduleClipRestore()
+                    return okJson("displayId" to displayId, "method" to "password_recovery_paste", "chars" to text.length)
+                }
+            }
         }
         log("type failed: text not landed displayId=$displayId chars=${text.length} focusedLen=${check.optString("text_after", "").length}")
         return errorJson("type failed: text not landed in focused field")
@@ -1597,6 +1666,10 @@ object MikaCtl {
                 // 不再全局可读。电脑侧拉取走 shell/root 通道,属主读不受影响;
                 // 先收 tmp 权限再改名,避免改名前的短暂全局可读窗口。
                 val tmp = File(BASE, "record-draft.json.rec.tmp")
+                // 复审修复：先建空文件收权限再写内容，不留先写后收的窗口
+                runCatching { tmp.delete() }
+                tmp.createNewFile()
+                restrictToOwner(tmp)
                 tmp.writeText(draft.toString())
                 restrictToOwner(tmp)
                 if (!tmp.renameTo(out)) {
@@ -2405,6 +2478,9 @@ object MikaCtl {
             for (i in 0 until steps.length()) {
                 val idx = i + 1
                 if (idx < fromStep) continue
+                if (run.nowMs() > RECIPE_TOTAL_MAX_MS) {
+                    throw RecipeStepFail(idx, "配方总时长超过上限 ${RECIPE_TOTAL_MAX_MS / 1000}s，步间停步（防单线程守护进程被长配方占死）")
+                }
                 val step = steps.optJSONObject(i)
                     ?: throw RecipeStepFail(idx, "步骤不是 JSON 对象")
                 recipeStep(run, idx, step)

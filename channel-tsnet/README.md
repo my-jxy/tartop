@@ -28,6 +28,11 @@ CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
 x86_64 同理换 `GOARCH=amd64` 与 x86_64 clang，产物放 `jniLibs/x86_64/`。
 编好的 `.so` 不进仓库（见 `.gitignore`），构建 APK 前先编这一份。
 
+托管端点构建期注入（公开代码脱敏）：源码默认 example.com 占位，正式包
+经 `-ldflags "-X main.hostedProvisionHost=<prov主机> -X main.hostedControlHost=<hs主机> -X main.hostedControlURL=https://<hs主机>"`
+注入真实值；Kotlin 侧对应值在未入库的 `local.properties`
+（`tartop.hostedControlUrl` / `tartop.provisionUrl`）。未注入构建的托管模式不可用。
+
 ## 运行约定
 
 子进程只读环境变量：`TS_MODE`、`TS_HOSTNAME`、`TS_AUTHKEY`、

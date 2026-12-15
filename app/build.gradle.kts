@@ -23,6 +23,26 @@ android {
         versionName = "0.1.57"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "GIT_HASH", "\"$gitHash\"")
+        // 托管端点构建期注入（2026-12-15 小柠檬拍板：公开代码脱敏、打包内置真实值）。
+        // 真实值写在未入库的 local.properties（tartop.hostedControlUrl /
+        // tartop.provisionUrl）或 -P 属性；未注入时用 example.com 占位，
+        // 托管模式不可用但不影响官方/自填模式。注入文件在 .gitignore 内。
+        val localProps: Map<String, String> = rootProject.file("local.properties")
+            .takeIf { it.exists() }
+            ?.readLines()
+            ?.mapNotNull { line ->
+                val t = line.trim()
+                val i = t.indexOf('=')
+                if (i > 0 && !t.startsWith("#")) t.substring(0, i).trim() to t.substring(i + 1).trim() else null
+            }?.toMap() ?: emptyMap()
+        fun injected(name: String, fallback: String): String =
+            providers.gradleProperty(name).orNull?.takeIf { it.isNotBlank() }
+                ?: localProps[name]?.takeIf { it.isNotBlank() }
+                ?: fallback
+        val hostedControlUrl = injected("tartop.hostedControlUrl", "https://hs.example.com")
+        val provisionUrl = injected("tartop.provisionUrl", "https://prov.example.com")
+        buildConfigField("String", "HOSTED_CONTROL_URL", "\"$hostedControlUrl\"")
+        buildConfigField("String", "PROVISION_URL", "\"$provisionUrl\"")
         // 关于页版本号后的 Beta 标记;出正式版时改成 false
         buildConfigField("boolean", "BETA", "true")
         buildConfigField("boolean", "ADB_LOGS", "false")

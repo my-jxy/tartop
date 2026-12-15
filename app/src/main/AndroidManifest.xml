@@ -208,7 +208,8 @@
             </intent-filter>
         </receiver>
         <service android:name="com.wangzan101.mika.channel.ChannelRecoverJobService" android:exported="true" android:permission="android.permission.BIND_JOB_SERVICE" />
-        <receiver android:name="com.wangzan101.mika.channel.ChannelRecoverReceiver" android:exported="true">
+        <!-- 复审修复：发送方只有 shell 守护进程（持有 DUMP），加 DUMP 门后任意应用发 RECOVER 广播被 AMS 拒 -->
+        <receiver android:name="com.wangzan101.mika.channel.ChannelRecoverReceiver" android:exported="true" android:permission="android.permission.DUMP">
             <intent-filter>
                 <action android:name="com.an.tartop.channel.RECOVER" />
             </intent-filter>
