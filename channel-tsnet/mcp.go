@@ -28,7 +28,7 @@ const mcpServerName = "tartop"
 
 // mcpServerVersion 与 app/build.gradle.kts 的 versionName 同步，
 // 发版时两处一并改（versionCode 同步递增）。
-const mcpServerVersion = "0.1.61"
+const mcpServerVersion = "0.1.62"
 
 var mcpSupportedVersions = map[string]bool{
 	"2025-06-18": true,

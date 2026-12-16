@@ -62,6 +62,11 @@ mika() { # 经 adbd shell 调挞控客户端（守护进程必须走 shell 上�
 # 会话注册表在 $STATE_DIR/sessions;心跳超 600s 或属主 pid 已死且超 120s 判僵尸抢占。
 # 环境:TARTOP_SESSION/TARTOP_CLASS/TARTOP_PRIORITY/TARTOP_LOCK_WAIT(0=忙就放弃)。
 SESSION="${TARTOP_SESSION:-adhoc}"
+# session 名校验:与守护进程/MCP 同一口径,非法直接报错退出(防拼进远程 shell/注册表文件名注入穿越)
+case "$SESSION" in
+  *[!A-Za-z0-9_-]*|"") echo "TARTOP_SESSION 非法:只允许 [A-Za-z0-9_-]{1,64}" >&2; exit 2 ;;
+esac
+[ "${#SESSION}" -le 64 ] || { echo "TARTOP_SESSION 非法:只允许 [A-Za-z0-9_-]{1,64}" >&2; exit 2; }
 SESS_CLASS="${TARTOP_CLASS:-parallel}"
 SESS_PRIO="${TARTOP_PRIORITY:-0}"
 SESS_WAIT="${TARTOP_LOCK_WAIT:-120}"
@@ -69,10 +74,17 @@ SESS_DIR="$STATE_DIR/sessions"
 mkdir -p "$SESS_DIR"
 sess() {
   python3 - "$SESS_DIR" "$SESSION" "$SESS_CLASS" "$SESS_PRIO" "$SESS_WAIT" "${TARTOP_SESSION_PID:-$PPID}" "$@" <<'PYEOF'
-import json, os, sys, time, datetime
+import json, os, sys, time, datetime, fcntl, re, tempfile
 d, name, cls, prio, wait_s, pid = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
 cmd = sys.argv[7] if len(sys.argv) > 7 else ""
+if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+    print("invalid-session"); sys.exit(2)
 now = time.time()
+_lock_f = open(os.path.join(d, ".registry.lock"), "a+")
+def lock():
+    fcntl.flock(_lock_f, fcntl.LOCK_EX)
+def unlock():
+    fcntl.flock(_lock_f, fcntl.LOCK_UN)
 def load_all():
     out = {}
     for f in os.listdir(d):
@@ -81,8 +93,10 @@ def load_all():
             except Exception: pass
     return out
 def save(s):
-    p = os.path.join(d, s["name"] + ".json"); tmp = p + ".tmp"
-    json.dump(s, open(tmp, "w")); os.rename(tmp, p)
+    p = os.path.join(d, s["name"] + ".json")
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=s["name"] + ".", suffix=".tmp")
+    with os.fdopen(fd, "w") as f: json.dump(s, f)
+    os.rename(tmp, p)
 def log(msg):
     with open(os.path.join(d, "channel-lock.log"), "a") as f:
         f.write(f"{datetime.datetime.now().isoformat()} {msg}\n")
@@ -102,40 +116,60 @@ def prune(all_s):
 if cmd == "acquire":
     deadline = now + wait_s
     while True:
-        all_s = prune(load_all())
-        others = {n: s for n, s in all_s.items() if n != name}
-        exc_other = any(s.get("class") == "exclusive" for s in others.values())
-        ok = (not others) if cls == "exclusive" else (not exc_other)
-        if ok:
-            s = all_s.get(name, {"name": name, "started": now, "displays": []})
-            s.update({"class": cls, "pid": pid, "priority": prio, "heartbeat": now})
-            save(s); print("acquired"); sys.exit(0)
+        lock()
+        try:
+            all_s = prune(load_all())
+            others = {n: s for n, s in all_s.items() if n != name}
+            exc_other = any(s.get("class") == "exclusive" for s in others.values())
+            ok = (not others) if cls == "exclusive" else (not exc_other)
+            if ok:
+                s = all_s.get(name, {"name": name, "started": now, "displays": []})
+                s.update({"class": cls, "pid": pid, "priority": prio, "heartbeat": now})
+                save(s); print("acquired"); sys.exit(0)
+        finally:
+            unlock()
         if time.time() >= deadline:
             print("busy"); sys.exit(3)
         time.sleep(2)
 elif cmd == "release":
-    try: os.remove(os.path.join(d, name + ".json"))
-    except Exception: pass
-    print(len(prune(load_all())))
+    lock()
+    try:
+        try: os.remove(os.path.join(d, name + ".json"))
+        except Exception: pass
+        print(len(prune(load_all())))
+    finally:
+        unlock()
 elif cmd == "touch":
-    all_s = load_all()
-    if name in all_s:
-        all_s[name]["heartbeat"] = now; save(all_s[name]); print("ok")
-    else:
-        print("missing")
+    lock()
+    try:
+        all_s = load_all()
+        if name in all_s:
+            all_s[name]["heartbeat"] = now; save(all_s[name]); print("ok")
+        else:
+            print("missing")
+    finally:
+        unlock()
 elif cmd in ("add-display", "remove-display"):
-    all_s = load_all(); s = all_s.get(name)
-    if s is None: print("missing"); sys.exit(0)
-    did = int(sys.argv[8])
-    ds = s.setdefault("displays", [])
-    if cmd == "add-display" and did not in ds: ds.append(did)
-    if cmd == "remove-display" and did in ds: ds.remove(did)
-    s["heartbeat"] = now; save(s); print("ok")
+    lock()
+    try:
+        all_s = load_all(); s = all_s.get(name)
+        if s is None: print("missing"); sys.exit(0)
+        did = int(sys.argv[8])
+        ds = s.setdefault("displays", [])
+        if cmd == "add-display" and did not in ds: ds.append(did)
+        if cmd == "remove-display" and did in ds: ds.remove(did)
+        s["heartbeat"] = now; save(s); print("ok")
+    finally:
+        unlock()
 elif cmd == "displays":
     s = load_all().get(name, {})
     print(" ".join(str(x) for x in s.get("displays", [])))
 elif cmd == "status":
-    print(json.dumps(prune(load_all()), ensure_ascii=False))
+    lock()
+    try:
+        print(json.dumps(prune(load_all()), ensure_ascii=False))
+    finally:
+        unlock()
 PYEOF
 }
 sess_touch_or_acquire() {

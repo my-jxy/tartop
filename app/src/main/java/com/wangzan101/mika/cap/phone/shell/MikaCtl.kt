@@ -1047,32 +1047,39 @@ object MikaCtl {
     }
 
     private fun muteForDisplay(displayId: Int, pkg: String) {
+        var muteNow = false
         synchronized(sessionLock) {
             val set = displayMutedPkgs.getOrPut(displayId) { mutableSetOf() }
             if (set.add(pkg)) {
                 val n = (muteRefCount[pkg] ?: 0) + 1
                 muteRefCount[pkg] = n
-                if (n == 1) setAppOpsPlayAudio(pkg, "ignore")
+                muteNow = n == 1
             }
         }
+        // appops exec 移出 sessionLock:只在计数 0→1 时触发,不在锁内等子进程
+        if (muteNow) setAppOpsPlayAudio(pkg, "ignore")
     }
 
     private fun unmuteDisplay(displayId: Int) {
+        val restore = mutableListOf<String>()
         synchronized(sessionLock) {
             val set = displayMutedPkgs.remove(displayId) ?: return
             for (pkg in set) {
                 val n = (muteRefCount[pkg] ?: 1) - 1
-                if (n <= 0) { muteRefCount.remove(pkg); setAppOpsPlayAudio(pkg, "allow") }
+                if (n <= 0) { muteRefCount.remove(pkg); restore.add(pkg) }
                 else muteRefCount[pkg] = n
             }
         }
+        for (pkg in restore) setAppOpsPlayAudio(pkg, "allow")
     }
 
     private fun unmuteAll() {
+        val restore: List<String>
         synchronized(sessionLock) {
-            for (pkg in muteRefCount.keys.toList()) setAppOpsPlayAudio(pkg, "allow")
+            restore = muteRefCount.keys.toList()
             muteRefCount.clear(); displayMutedPkgs.clear()
         }
+        for (pkg in restore) setAppOpsPlayAudio(pkg, "allow")
     }
 
     /** 关一块屏的统一收尾:释放静音计数、摘归属、释放虚拟屏。 */
@@ -1282,7 +1289,7 @@ object MikaCtl {
                     previewFinalClosed = true
                     writePreviewStatusLocked(open = false, displayId = -1, frameAtMs = 0L)
                 }
-                log("daemon stopping on request")
+                log("daemon stopping on request session=${sessionName.ifEmpty { "(shared)" }} displays=$ids")
                 // 岛自动收:守护进程停,岛跟着收(phone.sh down 的 island.sh hide 仍作兜底)
                 runCatching { islandHide() }
                 Thread { Thread.sleep(300); exitProcess(0) }.start()
