@@ -201,3 +201,41 @@ func TestDisplayLockSerializes(t *testing.T) {
 		t.Errorf("counter=%d want 16 (critical sections interleaved)", counter)
 	}
 }
+
+// 多会话并行（2026-12-16）：open/closeall 的 session/priority 参数透传守护进程
+// --session/--priority；非法会话名与越界优先级报错，不静默丢弃。
+func TestSessionArgs(t *testing.T) {
+	cases := []struct {
+		tool    string
+		args    map[string]any
+		want    []string
+		wantErr bool
+	}{
+		{"tartop_open_display", map[string]any{"session": "task-a"}, []string{"open", "--session", "task-a"}, false},
+		{"tartop_open_display", map[string]any{"session": "task-a", "priority": 100.0}, []string{"open", "--session", "task-a", "--priority", "100"}, false},
+		{"tartop_open_display", map[string]any{"dpi": 320.0, "session": "t2"}, []string{"open", "-", "-", "320", "--session", "t2"}, false},
+		{"tartop_open_display", map[string]any{"session": "bad name!"}, nil, true},
+		{"tartop_open_display", map[string]any{"session": ""}, []string{"open"}, false},
+		{"tartop_open_display", map[string]any{"priority": 101.0}, nil, true},
+		{"tartop_open_display", map[string]any{"priority": -100.0}, []string{"open", "--priority", "-100"}, false},
+		{"tartop_close_all_displays", map[string]any{}, []string{"closeall"}, false},
+		{"tartop_close_all_displays", map[string]any{"session": "task-a"}, []string{"closeall", "--session", "task-a"}, false},
+		{"tartop_close_all_displays", map[string]any{"session": "a/b"}, nil, true},
+	}
+	for _, c := range cases {
+		got, err := toolBuild(t, c.tool, c.args)
+		if c.wantErr {
+			if err == nil {
+				t.Errorf("%s %v: want error, got argv %v", c.tool, c.args, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s %v: unexpected error %v", c.tool, c.args, err)
+			continue
+		}
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s %v: got %v want %v", c.tool, c.args, got, c.want)
+		}
+	}
+}

@@ -136,6 +136,9 @@ object TreeBridge {
         val requestedAt = req.optLong("requestedAtMs", 0L)
         val ageMs = System.currentTimeMillis() - requestedAt
         Log.i(TAG, "handling request: requestId=$requestId displayId=$displayId ageMs=$ageMs")
+        // 桥心跳:开始处理即刷新状态时间戳,守护进程侧可区分「桥忙」与「桥死」
+        // (2026-12-16 并行化;重应用走查可达十余秒,心跳在=活着在干活)。
+        writeStatus(dir, enabled = true)
         if (requestId.isEmpty() || displayId < 0 || ageMs > STALE_REQUEST_MS) {
             Log.w(TAG, "drop invalid/stale request: requestId=$requestId displayId=$displayId ageMs=$ageMs")
             deleteRequest(reqFile)

@@ -91,6 +91,48 @@ mikaop ping    # {"ok":true,"pid":12345,"displays":[]}
 任意命令可带 `--step <Base64文字>`，顺带设定岛的语义标题（粘性，
 直到下一条带 `--step` 的命令替换）。
 
+任意命令也可带多会话参数 `--session <名>` 与 `--priority <n>`
+（名限字母/数字/下划线/连字符 1–64 字，优先级 -100–100），
+见下节「多会话并行」。不带时是空名共享会话，行为与旧版一致。
+
+## 多会话并行
+
+多个任务可以同时操控手机：每任务一个会话名、各自开虚拟屏、
+各自收尾，互不抢屏、不误关对方的屏。守护进程侧的隔离：
+
+- **屏归属**：`open` 登记 owner 会话（回执带 `session` 字段）；
+  `closeall --session <名>` 只关该会话的屏，不带 `--session`
+  仍关全部（旧行为）。`close <id>` 按 id 关，不看会话。
+- **岛仲裁**：岛只有一个，按会话优先级渲染（高者胜，同级最近
+  活跃者胜）：岛上显示胜者会话的 step/status，短标脉冲只发
+  胜者会话的动作；光圈任一会话开着即亮。`island mode
+  virtual|real` 是会话级模式，只影响本会话的岛文案。
+  优先级经 `--priority` 设定（粘性，之后同会话命令可省略）。
+- **静音引用计数**：`launch` 到虚拟屏时守护进程按包静音
+  （AppOps PLAY_AUDIO=ignore），关屏时按屏释放引用，计数归零
+  才恢复 allow；多会话同包互不误恢复。`stop` 恢复全部。
+  旧版守护进程无此能力时 `phone.sh` 侧记账兜底（见下）。
+- **命令并发**：截图类（shot/shotjpg/shotfull/shrink/ping/top）
+  走独立快速通道，不被长 tree/type/waitfor 堵住；其余命令在
+  轮询线程按到达顺序串行执行（命令级串行保安全，任务级并行
+  靠多屏隔离）。配方回放走专用线程，同一时刻只跑一条配方
+  （配方状态文件与录制账是单例），并发第二条直接拒绝。
+  无障碍桥只有一个请求槽，树读取与桥输入动作在守护进程内
+  串行化，不会串话。
+- **能力位**：`ping` 回执带 `parallel:true`、`mute_refcount:true`
+  与 `sessions`（displayId → owner 会话名映射），调用方据此
+  判断守护进程是否支持多会话。
+
+并行边界（产品口径）：
+
+- 同一应用不能在两块虚拟屏同时各开一份：第二会话 `launch`
+  同包得 code=7（应用在另一屏被别的任务用），这类任务要么
+  串行，要么共用一块屏。不同应用异屏并行无冲突。
+- 动全局状态的任务（改系统设置、切定位/作用域、主屏操作、
+  配方回放）不适合并行：电脑侧用 exclusive 会话类排空独占
+  （见 phone.sh 节），守护进程侧配方已单例守卫。
+- 轻读（只读接口、不开屏）不占会话，天然可并行。
+
 几个命令的细节：
 
 - `launch` 的 `code`：0=已启动；1=用户正在主屏用这个应用，不启动、
@@ -165,6 +207,20 @@ USB 插线自动识别唯一设备；无线调试先 `pair` 再 `connect`
 | `step '步骤文字'` | 换岛语义步骤，建议 ≤9 字 |
 | `pulse <动作> [目标] [end]` | 主屏动作脉冲 |
 | `down [--disconnect]` | 收尾：关虚拟屏 → 停守护进程（自动收岛）。默认不断 adb（下次 up 更快），`--disconnect` 才断开并忘掉记住的地址 |
+| `lock status\|acquire\|release` | 会话注册表查看/占位/释放（一般由 up/down 自动做，排查并行冲突时用） |
+
+多会话（电脑侧）：环境变量 `TARTOP_SESSION` 给任务起名
+（缺省 `adhoc`），`TARTOP_CLASS=parallel|exclusive`（缺省
+parallel），`TARTOP_PRIORITY` 岛优先级，`TARTOP_LOCK_WAIT`
+占位等待秒数（0=忙就放弃，up 以退出码 3 报 `session-busy`）。
+`up` 先占会话位：parallel 与 parallel 可并存，exclusive 等
+其他会话全部排空才占位，exclusive 在跑时 parallel 不启动。
+`down` 只关本会话的屏并释放会话；还有别的会话在跑时只释放
+不停守护进程。会话注册表在状态目录 `sessions/`，带心跳：
+心跳超 600 秒、或属主进程已死且心跳超 120 秒的会话判僵尸
+可抢占（抢占记 `channel-lock.log`）。`up` 会把守护进程
+`ping` 能力位存到状态目录 `daemon-caps.json`：守护进程带
+`mute_refcount` 时静音归守护进程引用计数，脚本不再记账。
 
 `tree` 的紧凑文本由同目录 `tools/tree-compact.py` 生成；
 要原始 JSON 直接读 `/tmp/phone-tree-<id>.json`，别改脚本输出口径。
@@ -224,6 +280,11 @@ JSON-RPC 错误 `-32602`。只读令牌调操控工具被拒，
 - `tartop_open_display` 的 `width`/`height`/`dpi` 各自可选、
   互不依赖（只给 `dpi` 也成立），缺省项用主屏同尺寸；
   范围 width/height 240–4096、dpi 120–640。
+- 并行多任务：`tartop_open_display` 可带 `session`（会话名）
+  与 `priority`（-100–100），屏归属与岛显示按会话隔离（见
+  「多会话并行」）；`tartop_close_all_displays` 带 `session`
+  只关该会话的屏，不带关全部。每任务一个 session 名、只关
+  自己会话的屏，收尾互不干扰。
 - `tartop_screenshot`/`tartop_shrink` 的 `quality` 可单独给
   （不给 `max_width` 时按默认 720）；范围 max_width 100–4000、
   quality 10–95；`full=true` 时给 `max_width`/`quality` 报错。

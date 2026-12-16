@@ -53,6 +53,43 @@ object MikaCtl {
 
     private lateinit var service: ShellService
     private val displays = LinkedHashMap<Int, AgentDisplay>()
+    // ---------- 多会话并行(2026-12-16 产品化) ----------
+    // 会话:调用方经 --session <名> 标识自己(缺省空名=旧版共享会话,行为兼容)。
+    // 屏归属:open 时登记 owner 会话与优先级;closeall 带 --session 只关本会话的屏。
+    // 岛仲裁:岛只有一个,按会话优先级(高者胜)再按最近活跃渲染胜者会话的
+    // step/status;短标脉冲只发胜者会话的。光圈任一会话开着即亮。
+    // 静音引用计数:launch 时按包静音、关屏时按屏释放,计数归零才恢复 allow,
+    // 多会话同包互不误恢复(原 phone.sh 侧记账在并行下会互相顶掉)。
+    private class SessionState {
+        var step: String? = null
+        var status: String? = null
+        var glow: Boolean = false
+        var priority: Int = 0
+        var lastActiveMs: Long = 0L
+        var mode: String = "virtual"
+    }
+    private val sessions = HashMap<String, SessionState>()
+    private val displayOwner = HashMap<Int, String>()
+    private val displayPriority = HashMap<Int, Int>()
+    private val displayMutedPkgs = HashMap<Int, MutableSet<String>>()
+    private val muteRefCount = HashMap<String, Int>()
+    private val sessionLock = Object()
+    // 桥互斥:树桥只有一个请求槽文件,fetchTreeJson 与 bridgeInputAction 必须串行;
+    // 快速通道与配方线程引入后靠这把锁保槽,不靠单线程假设。
+    private val bridgeMutex = Object()
+    // 快速通道:shot/top/ping 不碰桥、只读帧与任务信息,走独立线程池,
+    // 不被长 tree/type/waitfor 堵在轮询队列里(2026-12-16 实测 20s waitfor
+    // 把 shot 堵满 20.12s,叠加桥等待即超客户端 30s 超时)。
+    private val fastLane = java.util.concurrent.Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "mikaop-fastlane").apply { isDaemon = true }
+    }
+    // 配方回放专用线程:整条配方同步闭环可达分钟级,不能占轮询线程堵其他会话;
+    // 同一时刻只跑一条配方(配方状态文件与录制账是单例)。
+    private val recipeLane = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "mikaop-recipe").apply { isDaemon = true }
+    }
+    @Volatile private var recipeRunning = false
+    private val FAST_LANE_CMDS = setOf("shot", "shotjpg", "shotfull", "shrink", "ping", "top")
     private val logFile = File(BASE, "daemon.log")
     private const val LOG_MAX_BYTES = 2L * 1024 * 1024
     private val pidFile = File(BASE, "daemon.pid")
@@ -268,23 +305,33 @@ object MikaCtl {
     }
 
     private fun pollReqDir(reqDir: File, isBridge: Boolean = false) {
+        // 按 mtime 先来先服务:旧版按文件名排序,请求号是 pid-毫秒,等于按
+        // pid 字符串排队,多客户端时后到的低 pid 反而插队,顺序不可预期。
         val reqs = reqDir.listFiles { f -> f.name.startsWith("req-") && f.name.endsWith(".txt") }
-            ?.sortedBy { it.name }.orEmpty()
+            ?.sortedBy { it.lastModified() }.orEmpty()
         for (req in reqs) {
             val id = req.name.removePrefix("req-").removeSuffix(".txt")
             val line = runCatching { req.readText().trim() }.getOrNull().orEmpty()
             req.delete()
             if (line.isEmpty()) continue
             if (isBridge) lastBridgeActivityMs = System.currentTimeMillis()
-            val resp = try {
-                execute(line, id)
-            } catch (t: Throwable) {
-                // 日志只记命令名与长度:参数里有 type 的输入文本等敏感内容,
-                // 全文进 logcat/daemon.log 会落盘泄露;细节只回给发命令的一方(resp)。
-                Log.e(TAG, "command failed: cmd=${line.substringBefore(' ')} len=${line.length} err=${t.javaClass.simpleName}")
-                errorJson(t.javaClass.simpleName + ": " + (t.message ?: ""))
+            val cmdName = line.substringBefore(' ')
+            val dispatch: () -> String = {
+                try {
+                    execute(line, id)
+                } catch (t: Throwable) {
+                    // 日志只记命令名与长度:参数里有 type 的输入文本等敏感内容,
+                    // 全文进 logcat/daemon.log 会落盘泄露;细节只回给发命令的一方(resp)。
+                    Log.e(TAG, "command failed: cmd=$cmdName len=${line.length} err=${t.javaClass.simpleName}")
+                    errorJson(t.javaClass.simpleName + ": " + (t.message ?: ""))
+                }
             }
-            writeResp(id, resp)
+            when {
+                cmdName in FAST_LANE_CMDS -> fastLane.execute { writeResp(id, dispatch()) }
+                cmdName == "recipe" && line.split(Regex("\\s+")).getOrNull(1) == "run" ->
+                    recipeLane.execute { writeResp(id, dispatch()) }
+                else -> writeResp(id, dispatch())
+            }
         }
     }
 
@@ -306,9 +353,11 @@ object MikaCtl {
 
     // ---------- 实时预览发布 ----------
 
-    /** 原子写文件:先写同目录临时文件再改名,读方永远读不到写一半的内容。tmpTag 区分同进程内的并发写方。 */
+    /** 原子写文件:先写同目录临时文件再改名,读方永远读不到写一半的内容。
+     * tmp 名带纳秒后缀:快速通道引入后同目标可能被两个线程同时写,固定 tmp
+     * 名会互踩(2026-12-16 并行化)。 */
     private fun writeBytesAtomic(target: File, bytes: ByteArray, tmpTag: String) {
-        val tmp = File(target.parentFile, target.name + ".$tmpTag.tmp")
+        val tmp = File(target.parentFile, target.name + ".$tmpTag.${System.nanoTime()}.tmp")
         tmp.writeBytes(bytes)
         // 改名失败时旧文件还在原地,调用方会把旧内容当新结果:删掉目标再改一次,
         // 仍失败就记日志(截图路径另有长度复核兜底,不会把旧图报成功)。
@@ -660,18 +709,54 @@ object MikaCtl {
         islandSend(intent, foreground = true, amArgs = args)
     }
 
-    /** 设定语义步骤标题(粘性);与上次相同则不重复发。 */
-    private fun islandSetStep(step: String) {
-        if (step == islandStepSent) return
-        islandStepSent = step
-        islandShow(step = step, status = null, glow = null)
+    /** 设定语义步骤标题(粘性);与上次相同则不重复发。无会话上下文时写共享会话。 */
+    private fun islandSetStep(step: String) = islandSetStepFor(currentSession.get(), step)
+
+    /** 当前命令的会话上下文(快速通道/配方线程各自独立,不串会话)。 */
+    private val currentSession = ThreadLocal.withInitial { "" }
+
+    private fun sessionState(name: String): SessionState = synchronized(sessionLock) {
+        sessions.getOrPut(name) { SessionState() }
+    }
+
+    /** 岛仲裁胜者:优先级高者胜,同级最近活跃者胜;无会话时返回共享会话。 */
+    private fun islandWinner(): Pair<String, SessionState> = synchronized(sessionLock) {
+        sessions.entries.maxWithOrNull(
+            compareBy<Map.Entry<String, SessionState>> { it.value.priority }
+                .thenBy { it.value.lastActiveMs }
+        )?.let { it.key to it.value } ?: ("" to sessions.getOrPut("") { SessionState() })
+    }
+
+    /** 按仲裁结果重发岛面:胜者的 step/status + 任一会话的光圈。 */
+    private fun islandRender() {
+        val (_, win) = islandWinner()
+        val anyGlow = synchronized(sessionLock) { sessions.values.any { it.glow } }
+        val step = win.step; val status = win.status
+        if (step != islandStepSent || status != islandStatusSent || anyGlow != islandGlowSent) {
+            islandStepSent = step; islandStatusSent = status; islandGlowSent = anyGlow
+            islandShow(step = step, status = status, glow = anyGlow)
+        }
+    }
+
+    @Volatile private var islandGlowSent: Boolean = false
+
+    private fun islandSetStepFor(session: String, step: String) {
+        val st = sessionState(session)
+        synchronized(sessionLock) { st.step = step; st.lastActiveMs = System.currentTimeMillis() }
+        islandRender()
+    }
+
+    private fun islandSetGlowFor(session: String, on: Boolean) {
+        val st = sessionState(session)
+        synchronized(sessionLock) { st.glow = on; st.lastActiveMs = System.currentTimeMillis() }
+        islandRender()
     }
 
     /** 刷新动作状态行;不带 text extra,不会冲掉语义标题;与上次相同则不重复发。 */
     private fun islandSetStatus(status: String) {
-        if (status == islandStatusSent) return
-        islandStatusSent = status
-        islandShow(step = null, status = status, glow = null)
+        val st = sessionState(currentSession.get())
+        synchronized(sessionLock) { st.status = status; st.lastActiveMs = System.currentTimeMillis() }
+        islandRender()
     }
 
     /**
@@ -683,6 +768,9 @@ object MikaCtl {
      * 不做去重:同一动作连续发生也要逐次脉冲,岛侧窗口以最后一个为准顺延。
      */
     private fun islandPulseShort(short: String, final: Boolean) {
+        // 短标只发仲裁胜者会话的:多会话并行时非胜者的动作不抢小岛文字位,
+        // 否则两个任务的短标会互相顶替、用户看不出谁在干活(2026-12-16)。
+        if (islandWinner().first != currentSession.get()) return
         islandShow(step = null, status = null, glow = null, short = short, shortFinal = final)
     }
 
@@ -840,6 +928,8 @@ object MikaCtl {
         val pkg = appPackage ?: return
         islandStepSent = null
         islandStatusSent = null
+        islandGlowSent = false
+        synchronized(sessionLock) { sessions.values.forEach { it.glow = false } }
         val intent = Intent().setComponent(
             ComponentName(pkg, "com.wangzan101.mika.ui.IslandService"))
         islandSend(intent, foreground = false,
@@ -849,13 +939,13 @@ object MikaCtl {
     /** 包名 → 应用名(岛动作状态拼文案用,如 抖音);取不到返回 null。带缓存,best effort。 */
     private fun appLabel(pkg: String?): String? {
         if (pkg.isNullOrEmpty()) return null
-        appLabelCache[pkg]?.let { return it }
+        synchronized(appLabelCache) { appLabelCache[pkg]?.let { return it } }
         val label = runCatching {
             val pm = ShellContext.create().packageManager
             val info = pm.getApplicationInfo(pkg, 0)
             pm.getApplicationLabel(info).toString().takeIf { it.isNotEmpty() && it != pkg }
         }.getOrNull()
-        if (label != null) appLabelCache[pkg] = label
+        if (label != null) synchronized(appLabelCache) { appLabelCache[pkg] = label }
         return label
     }
 
@@ -889,7 +979,7 @@ object MikaCtl {
         }
     }
 
-    /** island 子命令:step <b64> [glow on|off] / status <b64> / glow on|off / show / hide。 */
+    /** island 子命令:step <b64> [glow on|off] / status <b64> / glow on|off / show / hide / mode <virtual|real>。 */
     private fun islandCommand(tokens: List<String>): String {
         fun decode(b64: String?): String? =
             b64?.let { runCatching { String(Base64.decode(it, Base64.DEFAULT), Charsets.UTF_8) }.getOrNull() }
@@ -900,8 +990,8 @@ object MikaCtl {
                 var glow: Boolean? = null
                 val gi = tokens.indexOf("glow")
                 if (gi >= 0) glow = tokens.getOrNull(gi + 1) == "on"
-                islandStepSent = step
-                islandShow(step = step, status = null, glow = glow)
+                islandSetStepFor(currentSession.get(), step)
+                if (glow != null) islandSetGlowFor(currentSession.get(), glow)
                 okJson("step" to step)
             }
             "status" -> {
@@ -911,11 +1001,20 @@ object MikaCtl {
             }
             "glow" -> {
                 val on = tokens.getOrNull(2) == "on"
-                islandShow(step = null, status = null, glow = on)
+                islandSetGlowFor(currentSession.get(), on)
                 okJson("glow" to on)
             }
+            "mode" -> {
+                // 会话级模式:只影响本会话的岛文案口径,不再有全局 mode.txt 竞争;
+                // mode.txt 仍作新会话缺省种子(电脑侧兼容)。
+                val m = tokens.getOrNull(2)
+                if (m != "virtual" && m != "real") return errorJson("mode must be virtual|real")
+                val st = sessionState(currentSession.get())
+                synchronized(sessionLock) { st.mode = m; st.lastActiveMs = System.currentTimeMillis() }
+                okJson("mode" to m, "session" to currentSession.get())
+            }
             "show" -> {
-                islandShow(step = islandStepSent, status = islandStatusSent, glow = null)
+                islandRender()
                 okJson("shown" to true)
             }
             "hide" -> {
@@ -937,10 +1036,84 @@ object MikaCtl {
     private fun errorJson(msg: String): String =
         JSONObject().put("ok", false).put("error", msg).toString()
 
+    // ---------- 静音引用计数(守护进程侧,2026-12-16 并行化) ----------
+    // 虚拟屏启动应用前按包 AppOps PLAY_AUDIO=ignore;计数按包维护、按屏释放:
+    // 两个会话同包各开一块屏时,先关的一方不许把另一方的静音恢复掉。
+    private fun setAppOpsPlayAudio(pkg: String, mode: String) {
+        runCatching {
+            val proc = Runtime.getRuntime().exec(arrayOf("cmd", "appops", "set", pkg, "PLAY_AUDIO", mode))
+            if (!proc.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) proc.destroyForcibly()
+        }.onFailure { log("appops set $pkg $mode failed: ${it.message}") }
+    }
+
+    private fun muteForDisplay(displayId: Int, pkg: String) {
+        synchronized(sessionLock) {
+            val set = displayMutedPkgs.getOrPut(displayId) { mutableSetOf() }
+            if (set.add(pkg)) {
+                val n = (muteRefCount[pkg] ?: 0) + 1
+                muteRefCount[pkg] = n
+                if (n == 1) setAppOpsPlayAudio(pkg, "ignore")
+            }
+        }
+    }
+
+    private fun unmuteDisplay(displayId: Int) {
+        synchronized(sessionLock) {
+            val set = displayMutedPkgs.remove(displayId) ?: return
+            for (pkg in set) {
+                val n = (muteRefCount[pkg] ?: 1) - 1
+                if (n <= 0) { muteRefCount.remove(pkg); setAppOpsPlayAudio(pkg, "allow") }
+                else muteRefCount[pkg] = n
+            }
+        }
+    }
+
+    private fun unmuteAll() {
+        synchronized(sessionLock) {
+            for (pkg in muteRefCount.keys.toList()) setAppOpsPlayAudio(pkg, "allow")
+            muteRefCount.clear(); displayMutedPkgs.clear()
+        }
+    }
+
+    /** 关一块屏的统一收尾:释放静音计数、摘归属、释放虚拟屏。 */
+    private fun closeDisplayLocked(id: Int): AgentDisplay? {
+        val ad = synchronized(displays) { displays.remove(id) } ?: return null
+        unmuteDisplay(id)
+        synchronized(sessionLock) { displayOwner.remove(id); displayPriority.remove(id) }
+        ad.release()
+        return ad
+    }
+
     private fun execute(line: String, requestId: String = ""): String {
         val channel = requestId.startsWith("http-")
         var tokens = line.split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (tokens.isEmpty()) return errorJson("empty command")
+        // --session <名> / --priority <n>:多会话并行上下文(2026-12-16)。
+        // 与 --step 同样先摘出来,位置参数不受影响;会话名只许安全字符,
+        // 优先级决定岛仲裁与 closeall 作用域,缺省 0。
+        var sessionName = ""
+        var sessionPriority: Int? = null
+        run {
+            val out = ArrayList<String>()
+            var i = 0
+            while (i < tokens.size) {
+                when (tokens[i]) {
+                    "--session" -> { sessionName = tokens.getOrNull(i + 1)?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{1,64}")) } ?: ""; i += 2 }
+                    "--priority" -> { sessionPriority = tokens.getOrNull(i + 1)?.toIntOrNull()?.coerceIn(-100, 100); i += 2 }
+                    else -> { out += tokens[i]; i += 1 }
+                }
+            }
+            tokens = out
+        }
+        if (tokens.isEmpty()) return errorJson("empty command")
+        currentSession.set(sessionName)
+        run {
+            val st = sessionState(sessionName)
+            synchronized(sessionLock) {
+                st.lastActiveMs = System.currentTimeMillis()
+                if (sessionPriority != null) st.priority = sessionPriority
+            }
+        }
         // --step <base64>:任意命令可顺带语义步骤;先摘出来设定岛标题(粘性),
         // 余下 token 保持原相对位置再分发,各命令的位置参数不受影响。
         val stepIdx = tokens.indexOf("--step")
@@ -996,7 +1169,13 @@ object MikaCtl {
             "recipe" -> recipeCommand(tokens)
             "ping" -> okJson(
                 "pid" to Process.myPid(),
-                "displays" to JSONArray(displays.keys.toList()),
+                "displays" to JSONArray(synchronized(displays) { displays.keys.toList() }),
+                // 多会话并行能力位:电脑侧据此决定静音记账归守护进程还是旧路。
+                "sessions" to JSONObject(synchronized(sessionLock) {
+                    displayOwner.mapKeys { it.key.toString() }
+                }),
+                "mute_refcount" to true,
+                "parallel" to true,
                 // 守护进程自升级判据：报自己加载的 APK 修改时间，App 更新后
                 // BootstrapService 发现不一致就重启守护进程换新代码（看门狗等）。
                 "apk_mtime" to apkMtime(),
@@ -1019,26 +1198,36 @@ object MikaCtl {
                 displaySizeError(width, height, density)?.let { return errorJson(it) }
                 val ad = AgentDisplay(service, width, height, density, service.displayManager)
                 synchronized(displays) { displays[ad.displayId] = ad }
+                synchronized(sessionLock) {
+                    displayOwner[ad.displayId] = sessionName
+                    displayPriority[ad.displayId] = sessionState(sessionName).priority
+                }
                 writeStatus()
-                log("opened display ${ad.displayId} ${width}x$height@$density")
-                okJson("displayId" to ad.displayId, "width" to width, "height" to height, "dpi" to density)
+                log("opened display ${ad.displayId} ${width}x$height@$density session=$sessionName")
+                okJson("displayId" to ad.displayId, "width" to width, "height" to height, "dpi" to density,
+                    "session" to sessionName)
             }
             "close" -> {
                 val id = arg(1).toInt()
-                val ad = synchronized(displays) { displays.remove(id) } ?: throw IllegalArgumentException("no such display: $id")
-                ad.release()
+                closeDisplayLocked(id) ?: throw IllegalArgumentException("no such display: $id")
                 writeStatus()
                 okJson("displayId" to id)
             }
             "closeall" -> {
+                // 带 --session 只关本会话的屏(并行下不许误关别人的屏);
+                // 无会话上下文保持旧口径全关(单任务旧客户端兼容)。
                 val ids = synchronized(displays) { displays.keys.toList() }
-                ids.forEach { synchronized(displays) { displays.remove(it) }?.release() }
+                    .filter { sessionName.isEmpty() || synchronized(sessionLock) { displayOwner[it] } == sessionName }
+                ids.forEach { closeDisplayLocked(it) }
                 writeStatus()
-                okJson("closed" to JSONArray(ids))
+                okJson("closed" to JSONArray(ids), "session" to sessionName)
             }
             "launch" -> {
                 val id = arg(1).toInt(); display(id)
                 val pkg = arg(2)
+                // 虚拟屏静音启动(守护进程侧引用计数,见 muteForDisplay):
+                // 先静音再启动,启动失败也保留计数到关屏时释放,不漏恢复。
+                muteForDisplay(id, pkg)
                 val code = service.startApp(id, pkg)
                 okJson("displayId" to id, "package" to pkg, "code" to code, "meaning" to startMeaning(code))
             }
@@ -1078,7 +1267,8 @@ object MikaCtl {
             }
             "stop" -> {
                 val ids = synchronized(displays) { displays.keys.toList() }
-                ids.forEach { synchronized(displays) { displays.remove(it) }?.release() }
+                ids.forEach { closeDisplayLocked(it) }
+                unmuteAll()
                 // 延后还原可能还没到期就停机:同步补一次,不把用户剪贴板留成粘贴文本
                 runCatching { service.restoreClip() }
                 runCatching { service.releaseAll() }
@@ -1219,7 +1409,10 @@ object MikaCtl {
      * 经无障碍桥对焦点输入节点做动作(pasteFocused/setTextFocused/focusedText),
      * 返回桥结果 JSON;桥不可用/超时返回 null。结果含 text_after 落地证据。
      */
-    private fun bridgeInputAction(displayId: Int, action: String, text: String? = null, replace: Boolean = false): JSONObject? {
+    private fun bridgeInputAction(displayId: Int, action: String, text: String? = null, replace: Boolean = false): JSONObject? =
+        synchronized(bridgeMutex) { bridgeInputActionLocked(displayId, action, text, replace) }
+
+    private fun bridgeInputActionLocked(displayId: Int, action: String, text: String? = null, replace: Boolean = false): JSONObject? {
         val pkg = appPackage ?: return null
         val bridge = File("/sdcard/Android/data/$pkg/files/bridge")
         val status = runCatching { JSONObject(File(bridge, "a11y-status.json").readText()) }.getOrNull()
@@ -1240,7 +1433,10 @@ object MikaCtl {
             writeTextAtomicBridgePair(reqFile, req.toString(), "tree")
         }.onFailure { return null }
         val resultFile = File(bridge, "tree-$displayId.json")
-        val deadline = System.currentTimeMillis() + 4000
+        // 输入动作等待上限 10s:桥线程串行走查,重应用(Douyin 等)单次走查
+        // 实测可达 15s 级排队;旧 4s 在并行争用下必超时并触发 type 回退
+        // 放大(2026-12-16 早卡)。截图已走快速通道,不再被桥等待堵住。
+        val deadline = System.currentTimeMillis() + 10_000
         while (System.currentTimeMillis() < deadline) {
             val raw = runCatching { resultFile.readText() }.getOrNull()
             if (raw != null && raw.contains(requestId)) {
@@ -1671,7 +1867,10 @@ object MikaCtl {
      * 成功返回 (结果 JSON, 结果原文) 并刷新 treeCache;失败抛 TreeException。
      * tree() 命令用 TREE_WAIT_MS,tap 查目标用 TAP_TARGET_WAIT_MS 短等。
      */
-    private fun fetchTreeJson(displayId: Int, waitMs: Long): Pair<JSONObject, String> {
+    private fun fetchTreeJson(displayId: Int, waitMs: Long): Pair<JSONObject, String> =
+        synchronized(bridgeMutex) { fetchTreeJsonLocked(displayId, waitMs) }
+
+    private fun fetchTreeJsonLocked(displayId: Int, waitMs: Long): Pair<JSONObject, String> {
         val pkg = appPackage ?: throw TreeException("mika app package not found")
         val bridge = File("/sdcard/Android/data/$pkg/files/bridge")
         val status = runCatching { JSONObject(File(bridge, "a11y-status.json").readText()) }.getOrNull()
@@ -2247,14 +2446,17 @@ object MikaCtl {
         val ad = requireDisplay(id)
         val key = "$maxWidth/$quality"
         val stamp = ad.lastFrameAt()
-        if (stamp != null && lastJpegStamp[id] == stamp && lastJpegKey[id] == key) {
-            // 缓存命中还要文件真在且长度对得上:文件被外部删掉/截断时回缓存元数据
-            // 会让电脑侧拉到不存在或旧的文件,此时落回重新编码。
-            val cached = lastJpegMeta[id]
-            val cachedFile = File(BASE, "shot-$id.jpg")
-            if (cached != null && cachedFile.isFile &&
-                cachedFile.length() == cached.optLong("bytes", -1L)) {
-                return cached.toString()
+        // 快速通道引入后同屏截图可能并发:缓存表加锁,编码本身在锁外。
+        synchronized(lastJpegMeta) {
+            if (stamp != null && lastJpegStamp[id] == stamp && lastJpegKey[id] == key) {
+                // 缓存命中还要文件真在且长度对得上:文件被外部删掉/截断时回缓存元数据
+                // 会让电脑侧拉到不存在或旧的文件,此时落回重新编码。
+                val cached = lastJpegMeta[id]
+                val cachedFile = File(BASE, "shot-$id.jpg")
+                if (cached != null && cachedFile.isFile &&
+                    cachedFile.length() == cached.optLong("bytes", -1L)) {
+                    return cached.toString()
+                }
             }
         }
         var bmp: Bitmap? = null
@@ -2280,9 +2482,11 @@ object MikaCtl {
             .put("origWidth", ow)
             .put("origHeight", oh)
         if (stamp != null) {
-            lastJpegStamp[id] = stamp
-            lastJpegKey[id] = key
-            lastJpegMeta[id] = JSONObject(meta.toString()).put("unchanged", true)
+            synchronized(lastJpegMeta) {
+                lastJpegStamp[id] = stamp
+                lastJpegKey[id] = key
+                lastJpegMeta[id] = JSONObject(meta.toString()).put("unchanged", true)
+            }
         }
         return meta.toString()
     }
@@ -2585,13 +2789,14 @@ object MikaCtl {
                     displaySizeError(width, height, density)?.let { throw RecipeStepFail(idx, it) }
                     val ad = AgentDisplay(service, width, height, density, service.displayManager)
                     synchronized(displays) { displays[ad.displayId] = ad }
+                    synchronized(sessionLock) { displayOwner[ad.displayId] = currentSession.get() }
                     run.displayId = ad.displayId
                     writeStatus()
                     run.log("    -> display ${ad.displayId} ${width}x$height@$density")
                 }
                 "close" -> {
                     val id = run.displayId ?: throw RecipeStepFail(idx, "close 时没有会话屏")
-                    synchronized(displays) { displays.remove(id) }?.release()
+                    closeDisplayLocked(id)
                         ?: throw RecipeStepFail(idx, "close 失败: no such display: $id")
                     run.displayId = null
                     writeStatus()
@@ -2609,6 +2814,7 @@ object MikaCtl {
                         }.onFailure { log("recipe freshStart force-stop failed: ${it.message}") }
                         run.log("    freshStart: 已强停 $pkg,按冷启动打开")
                     }
+                    muteForDisplay(id, pkg)
                     val code = service.startApp(id, pkg)
                     if (code !in listOf(0, 4)) {
                         val hint = when (code) {
@@ -2735,6 +2941,19 @@ object MikaCtl {
     }
 
     private fun runRecipe(fileName: String, fromStep: Int): String {
+        // 配方单例:状态文件/录制账单例,第二条并发配方直接拒,不排队假装能跑。
+        synchronized(sessionLock) {
+            if (recipeRunning) return recipeResultJson(2, null, null, "已有配方在运行,请等它结束", null, null, 0L, JSONArray(), null)
+            recipeRunning = true
+        }
+        try {
+            return runRecipeInner(fileName, fromStep)
+        } finally {
+            recipeRunning = false
+        }
+    }
+
+    private fun runRecipeInner(fileName: String, fromStep: Int): String {
         // 文件名参数只认纯文件名:带路径分隔符或 .. 直接拒,不靠 File().name 默默截断
         if (fileName.contains('/') || fileName.contains('\\') || fileName.contains("..")) {
             return recipeResultJson(2, null, null, "配方文件名不合法: $fileName",

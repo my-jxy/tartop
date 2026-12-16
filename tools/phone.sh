@@ -54,8 +54,96 @@ need_serial() {
 
 mika() { # 经 adbd shell 调挞控客户端（守护进程必须走 shell 上下文）
   need_serial
-  "$ADB" -s "$SER" shell "APK=\$(pm path com.an.tartop | sed 's/^package://'); CLASSPATH=\$APK app_process /system/bin $CTL $*" 2>/dev/null
+  "$ADB" -s "$SER" shell "APK=\$(pm path com.an.tartop | sed 's/^package://'); CLASSPATH=\$APK app_process /system/bin $CTL $* --session $SESSION --priority $SESS_PRIO" 2>/dev/null
 }
+# ---------- 多会话并行 ----------
+# 多个任务可同时操控:每任务一个会话(TARTOP_SESSION),各自开虚拟屏、各自收尾。
+# 类:parallel(默认,异屏并行)/exclusive(动全局状态的任务,等其他会话排空)。
+# 会话注册表在 $STATE_DIR/sessions;心跳超 600s 或属主 pid 已死且超 120s 判僵尸抢占。
+# 环境:TARTOP_SESSION/TARTOP_CLASS/TARTOP_PRIORITY/TARTOP_LOCK_WAIT(0=忙就放弃)。
+SESSION="${TARTOP_SESSION:-adhoc}"
+SESS_CLASS="${TARTOP_CLASS:-parallel}"
+SESS_PRIO="${TARTOP_PRIORITY:-0}"
+SESS_WAIT="${TARTOP_LOCK_WAIT:-120}"
+SESS_DIR="$STATE_DIR/sessions"
+mkdir -p "$SESS_DIR"
+sess() {
+  python3 - "$SESS_DIR" "$SESSION" "$SESS_CLASS" "$SESS_PRIO" "$SESS_WAIT" "${TARTOP_SESSION_PID:-$PPID}" "$@" <<'PYEOF'
+import json, os, sys, time, datetime
+d, name, cls, prio, wait_s, pid = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
+cmd = sys.argv[7] if len(sys.argv) > 7 else ""
+now = time.time()
+def load_all():
+    out = {}
+    for f in os.listdir(d):
+        if f.endswith(".json"):
+            try: out[f[:-5]] = json.load(open(os.path.join(d, f)))
+            except Exception: pass
+    return out
+def save(s):
+    p = os.path.join(d, s["name"] + ".json"); tmp = p + ".tmp"
+    json.dump(s, open(tmp, "w")); os.rename(tmp, p)
+def log(msg):
+    with open(os.path.join(d, "channel-lock.log"), "a") as f:
+        f.write(f"{datetime.datetime.now().isoformat()} {msg}\n")
+def alive(p):
+    try: os.kill(p, 0); return True
+    except Exception: return False
+def prune(all_s):
+    for n, s in list(all_s.items()):
+        if n == name: continue
+        hb = now - s.get("heartbeat", 0)
+        if hb > 600 or (not alive(s.get("pid", -1)) and hb > 120):
+            log(f"steal stale session {n} hb_age={hb:.0f}s pid={s.get('pid')}")
+            try: os.remove(os.path.join(d, n + ".json"))
+            except Exception: pass
+            del all_s[n]
+    return all_s
+if cmd == "acquire":
+    deadline = now + wait_s
+    while True:
+        all_s = prune(load_all())
+        others = {n: s for n, s in all_s.items() if n != name}
+        exc_other = any(s.get("class") == "exclusive" for s in others.values())
+        ok = (not others) if cls == "exclusive" else (not exc_other)
+        if ok:
+            s = all_s.get(name, {"name": name, "started": now, "displays": []})
+            s.update({"class": cls, "pid": pid, "priority": prio, "heartbeat": now})
+            save(s); print("acquired"); sys.exit(0)
+        if time.time() >= deadline:
+            print("busy"); sys.exit(3)
+        time.sleep(2)
+elif cmd == "release":
+    try: os.remove(os.path.join(d, name + ".json"))
+    except Exception: pass
+    print(len(prune(load_all())))
+elif cmd == "touch":
+    all_s = load_all()
+    if name in all_s:
+        all_s[name]["heartbeat"] = now; save(all_s[name]); print("ok")
+    else:
+        print("missing")
+elif cmd in ("add-display", "remove-display"):
+    all_s = load_all(); s = all_s.get(name)
+    if s is None: print("missing"); sys.exit(0)
+    did = int(sys.argv[8])
+    ds = s.setdefault("displays", [])
+    if cmd == "add-display" and did not in ds: ds.append(did)
+    if cmd == "remove-display" and did in ds: ds.remove(did)
+    s["heartbeat"] = now; save(s); print("ok")
+elif cmd == "displays":
+    s = load_all().get(name, {})
+    print(" ".join(str(x) for x in s.get("displays", [])))
+elif cmd == "status":
+    print(json.dumps(prune(load_all()), ensure_ascii=False))
+PYEOF
+}
+sess_touch_or_acquire() {
+  if [ "$(sess touch)" = "missing" ]; then
+    SESS_WAIT=30 sess acquire >/dev/null 2>&1 || { echo '{"ok":false,"step":"session-busy"}'; return 1; }
+  fi
+}
+
 
 fetch() { # fetch <手机路径> <本地路径> [raw|gz]，失败回退 adb pull
   local remote="$1" localf="$2" mode="${3:-raw}"
@@ -79,6 +167,19 @@ daemon_alive() {
 }
 
 case "${1:-}" in
+  pair|connect|status|up|down|lock) ;;
+  *) sess_touch_or_acquire || exit 3 ;;
+esac
+
+case "${1:-}" in
+  lock)
+    case "${2:-status}" in
+      status) sess status ;;
+      acquire) sess acquire ;;
+      release) sess release ;;
+      *) echo "usage: phone.sh lock status|acquire|release" >&2; exit 2 ;;
+    esac
+    ;;
   pair)
     ADDR="${2:?需要配对地址:端口（无线调试「使用配对码配对设备」里显示）}"
     CODE="${3:?需要配对码}"
@@ -104,6 +205,9 @@ case "${1:-}" in
     ;;
   up)
     need_serial
+    if ! sess acquire >/dev/null; then
+      echo '{"ok":false,"step":"session-busy"}'; exit 3
+    fi
     TEXT="${2:-操作中}"
     "$ADB" -s "$SER" shell 'pm path com.an.tartop' >/dev/null 2>&1 \
       || { echo "挞控未装：先 adb install 挞控 APK" >&2; exit 1; }
@@ -113,6 +217,7 @@ case "${1:-}" in
       "$ADB" -s "$SER" shell 'for i in $(seq 1 50); do p=$(cat /data/local/tmp/mikaop/daemon.pid 2>/dev/null); [ -n "$p" ] && [ -d /proc/$p ] && exit 0; sleep 0.2; done; exit 1' >/dev/null 2>&1
     fi
     PING="$(mika ping)"
+    echo "$PING" > "$STATE_DIR/daemon-caps.json"
     if echo "$PING" | grep -q '"ok":true'; then
       mika "island step $(printf %s "$TEXT" | base64 -w0 2>/dev/null || printf %s "$TEXT" | base64) glow on" >/dev/null 2>&1
     fi
@@ -199,7 +304,8 @@ case "${1:-}" in
   launch)
     # 虚拟屏静音启动：id!=0 时启动前按包 AppOps PLAY_AUDIO=ignore，只静音
     # 该应用，不动系统媒体音量、不影响主屏听歌；记账，down 时恢复 allow。
-    if [ "${2:-0}" != "0" ] && [ -n "${3:-}" ]; then
+    # 新守护进程自带静音引用计数(mute_refcount 能力位),脚本侧不再记账。
+    if [ "${2:-0}" != "0" ] && [ -n "${3:-}" ] && ! grep -q '"mute_refcount":true' "$STATE_DIR/daemon-caps.json" 2>/dev/null; then
       need_serial
       "$ADB" -s "$SER" shell "cmd appops set $3 PLAY_AUDIO ignore" >/dev/null 2>&1 \
         && echo "$3" >> "$STATE_DIR/muted-pkgs"
@@ -208,14 +314,40 @@ case "${1:-}" in
     echo "${OUT:-无输出（守护进程没在跑？先 phone.sh up）}"
     echo "$OUT" | grep -q '"ok":true'
     ;;
-  open|close|closeall|tap|swipe|key|recipe|record)
-    # 守护进程命令透传：open / launch <id> <包名> / tap <id> <x> <y> 等，参数见 docs/INTERFACE.md
+  open)
+    OUT="$(mika "$*")"
+    echo "${OUT:-无输出（守护进程没在跑？先 phone.sh up）}"
+    if echo "$OUT" | grep -q '"ok":true'; then
+      DID="$(echo "$OUT" | grep -o '"displayId":[0-9]*' | grep -o '[0-9]*' | head -1)"
+      [ -n "$DID" ] && sess add-display "$DID" >/dev/null
+      exit 0
+    fi
+    exit 1
+    ;;
+  close)
+    OUT="$(mika "$*")"
+    echo "${OUT:-无输出（守护进程没在跑？先 phone.sh up）}"
+    echo "$OUT" | grep -q '"ok":true' && sess remove-display "${2:-0}" >/dev/null
+    echo "$OUT" | grep -q '"ok":true'
+    ;;
+  closeall|tap|swipe|key|recipe|record)
+    # 守护进程命令透传：launch <id> <包名> / tap <id> <x> <y> 等，参数见 docs/INTERFACE.md
     OUT="$(mika "$*")"
     echo "${OUT:-无输出（守护进程没在跑？先 phone.sh up）}"
     echo "$OUT" | grep -q '"ok":true'
     ;;
   down)
     need_serial
+    # 只关本会话的屏;还有别的会话在跑就只释放本会话,不停守护进程。
+    for DID in $(sess displays); do
+      mika "close $DID" >/dev/null 2>&1
+      sess remove-display "$DID" >/dev/null
+    done
+    REMAIN="$(sess release)"
+    if [ "${REMAIN:-0}" != "0" ]; then
+      echo "down: 会话 $SESSION 已释放,还有 $REMAIN 个会话在跑(守护进程不停)"
+      exit 0
+    fi
     if [ -f "$STATE_DIR/muted-pkgs" ]; then
       sort -u "$STATE_DIR/muted-pkgs" | while read -r pkg; do
         [ -n "$pkg" ] && "$ADB" -s "$SER" shell "cmd appops set $pkg PLAY_AUDIO allow" >/dev/null 2>&1

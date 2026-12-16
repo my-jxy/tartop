@@ -18,6 +18,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,7 +28,7 @@ const mcpServerName = "tartop"
 
 // mcpServerVersion 与 app/build.gradle.kts 的 versionName 同步，
 // 发版时两处一并改（versionCode 同步递增）。
-const mcpServerVersion = "0.1.60"
+const mcpServerVersion = "0.1.61"
 
 var mcpSupportedVersions = map[string]bool{
 	"2025-06-18": true,
@@ -162,6 +163,37 @@ func dispProp() map[string]any {
 	return intProp("虚拟屏 displayId（tartop_open_display 返回）；主屏 0 经通道一律拒绝")
 }
 
+// sessionProp:多会话并行标识(2026-12-16)。同一 Muse 派多个并行任务时,
+// 每任务用不同 session 名开屏,岛按优先级仲裁、closeall 按会话收尾互不干扰。
+func sessionProp() map[string]any {
+	return strProp("会话名（字母/数字/下划线/连字符，1–64 字），可选。并行多任务时每任务一个名字")
+}
+
+var sessionNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// sessionArgv 把可选 session/priority 参数翻成守护进程的 --session/--priority。
+func sessionArgv(args map[string]any) ([]string, error) {
+	var out []string
+	s, has, err := argStr(args, "session", false)
+	if err != nil {
+		return nil, err
+	}
+	if has && s != "" {
+		if !sessionNameRe.MatchString(s) {
+			return nil, fmt.Errorf("parameter session must match [A-Za-z0-9_-]{1,64}")
+		}
+		out = append(out, "--session", s)
+	}
+	p, hasP, err := argIntRange(args, "priority", false, -100, 100)
+	if err != nil {
+		return nil, err
+	}
+	if hasP {
+		out = append(out, "--priority", strconv.Itoa(p))
+	}
+	return out, nil
+}
+
 func argInt(args map[string]any, key string, required bool) (int, bool, error) {
 	v, ok := args[key]
 	if !ok || v == nil {
@@ -246,9 +278,10 @@ func init() {
 		},
 		{
 			Name:        "tartop_open_display",
-			Description: "开一块虚拟屏（默认与主屏同分辨率）。width/height/dpi 各自可选、互不依赖，缺省项用主屏同尺寸。返回 displayId。只读令牌也可开（每令牌至多 4 块）。",
+			Description: "开一块虚拟屏（默认与主屏同分辨率）。width/height/dpi 各自可选、互不依赖，缺省项用主屏同尺寸。返回 displayId。只读令牌也可开（每令牌至多 4 块）。并行多任务时给每任务传不同 session 名，屏归属与岛显示按会话隔离。",
 			Schema: objSchema(map[string]any{
 				"width": intProp("宽（像素，240–4096），可选"), "height": intProp("高（像素，240–4096），可选"), "dpi": intProp("dpi（120–640），可选"),
+				"session": sessionProp(), "priority": intProp("会话优先级（-100–100，岛仲裁用），可选"),
 			}),
 			build: func(args map[string]any) ([]string, error) {
 				// 通道 open 是位置参数 [宽 高 dpi]：只给后面的项时，
@@ -272,7 +305,11 @@ func init() {
 						argv = append(argv, "-")
 					}
 				}
-				return argv, nil
+				sa, err := sessionArgv(args)
+				if err != nil {
+					return nil, err
+				}
+				return append(argv, sa...), nil
 			},
 		},
 		{
@@ -283,9 +320,17 @@ func init() {
 		},
 		{
 			Name:        "tartop_close_all_displays",
-			Description: "关全部虚拟屏。操控级。",
-			Schema:      objSchema(map[string]any{}),
-			build:       func(args map[string]any) ([]string, error) { return []string{"closeall"}, nil },
+			Description: "关虚拟屏。传 session 只关该会话的屏（并行收尾互不干扰）；不传关全部。操控级。",
+			Schema: objSchema(map[string]any{
+				"session": sessionProp(),
+			}),
+			build: func(args map[string]any) ([]string, error) {
+				sa, err := sessionArgv(args)
+				if err != nil {
+					return nil, err
+				}
+				return append([]string{"closeall"}, sa...), nil
+			},
 		},
 		{
 			Name:        "tartop_launch",

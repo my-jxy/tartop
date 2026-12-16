@@ -550,6 +550,38 @@ uiautomator 同理在 root 上下文静默失败。
    做完并关 adbd 通道，核对 adbd 端口归 0；通用版 down 默认不断 adb，
    要断开加 `--disconnect`）。
 
+## 并行多任务
+
+同时派多个手机任务时，每任务一个会话、各自开屏、各自收尾，
+不要排队串行等：
+
+- **会话命名**：phone.sh 路线给每个任务设
+  `TARTOP_SESSION=<任务名>`（如 `douyin-wake`、`checkin`）；
+  MCP 路线 `tartop_open_display` 传 `session` 参数。会话名
+  用任务语义名，不同任务不许共用一个名字。
+- **会话类**：默认 `parallel`（异屏并行）。动全局状态的任务
+  （改系统设置、切定位/作用域、主屏操作、配方回放）设
+  `TARTOP_CLASS=exclusive`：等其他会话排空才开工，在跑期间
+  其他 parallel 任务不启动（up 报 session-busy 退出码 3，
+  延期到下一轮，不要硬闯或杀别人会话）。
+- **优先级**：`TARTOP_PRIORITY`（或 MCP `priority`）决定岛上
+  显示谁的步骤：时效性强的任务给高优先级（如打卡 100、
+  私信处理 10）。岛只显示胜者会话，低优先级任务的岛文字
+  不显示属正常，不要为抢岛反复 step。
+- **同包冲突**：同一应用不能在两块屏各开一份，第二会话
+  launch 同包得 code=7。同包任务串行或共用一块屏；
+  异包任务放心并行。
+- **收尾隔离**：每任务只收自己的尾（phone.sh down 按会话
+  关屏；MCP `tartop_close_all_displays` 带 session）。不许
+  无会话 closeall/stop 去收别人的场。最后一个会话 down
+  才停守护进程。
+- **轻读不占会话**：只读接口（如挞抖 `--no-wake` 轻读）
+  不开屏、不占会话，可与任何任务并行；需要唤醒应用时才
+  进会话。
+- 截图在并行下走守护进程快速通道，长 tree/type 不会堵住
+  截图；截图报 `timeout waiting for daemon` 时先 ping 判活
+  再重试，不要直接重开屏或重启守护进程（会误伤并行任务）。
+
 ## 命令速查
 
 入口脚本（本机版与发布包通用版 `tools/phone.sh` 命令面相同）：
