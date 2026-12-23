@@ -13,7 +13,7 @@ val gitHash: String = runCatching {
 
 android {
     namespace = "com.wangzan101.mika"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.an.tartop"
@@ -89,10 +89,6 @@ android {
     sourceSets.getByName("androidTest").assets.srcDir(rootProject.file("eval/tasks"))
 
     buildTypes {
-        // 发布包不可调试（发布清单核死项）：显式写死，不靠 AGP 默认。
-        getByName("release") {
-            isDebuggable = false
-        }
         // 真机验收时并排安装,保留发行版和用户数据;默认构建标识不变。
         if (providers.gradleProperty("devInstall").isPresent) getByName("debug") {
             applicationIdSuffix = ".dev"
@@ -200,7 +196,7 @@ dependencies {
 
 // JVM 单测只在 debug 上跑:release/perf/logs 的代码与 debug 相同,各编一遍、跑一遍只是重复(裸 :app:test 还会因此内存不够)
 androidComponents {
-    beforeVariants { variant -> if (variant.buildType != "debug") variant.enableUnitTest = false }
+    // AGP9 本地构建树：enableUnitTest 已移除，单测只显式跑 testDebugUnitTest，此处留空
 }
 
 // 发布包签名:assembleRelease 出包后接着用发布密钥签,并带上从旧证书(早期版本用的本机调试证书)换到发布密钥的
