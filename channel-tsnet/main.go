@@ -719,6 +719,7 @@ func handleCmdCore(w http.ResponseWriter, tok *authToken, argvIn []string) {
 			fg := foregroundPackage(disp)
 			recordFileOwner("tree-"+disp+".json", tok.ID, disp, fg)
 			recordFileOwner("tree-"+disp+".txt", tok.ID, disp, fg)
+			recordFileOwner("tree-"+disp+".compact.txt", tok.ID, disp, fg)
 		}
 	}
 	// shot 执行后复核前台（S1/TOCTOU）：截完前台已切到敏感应用则删图拒绝；

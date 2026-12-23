@@ -1036,6 +1036,12 @@ object MikaCtl {
     private fun errorJson(msg: String): String =
         JSONObject().put("ok", false).put("error", msg).toString()
 
+    /** 文件指纹(mtime+长度):等桥结果时先比指纹、变了才整串读。旧写法
+     *  每 15ms 把上一份几百 KB 的旧结果整串重读一遍等新结果落盘,
+     *  纯浪费 IO 与 CPU;指纹没变就只 sleep。mtime 分辨率兜底:调用方
+     *  每 500ms 强制读一次,同毫秒同长度的新结果也不会被漏掉。 */
+    private fun fileStamp(f: File): Pair<Long, Long> = f.lastModified() to f.length()
+
     // ---------- 静音引用计数(守护进程侧,2026-12-16 并行化) ----------
     // 虚拟屏启动应用前按包 AppOps PLAY_AUDIO=ignore;计数按包维护、按屏释放:
     // 两个会话同包各开一块屏时,先关的一方不许把另一方的静音恢复掉。
@@ -1433,18 +1439,30 @@ object MikaCtl {
         if (text != null) req.put("text", text)
         if (replace) req.put("replace", true)
         val reqFile = File(bridge, "tree-request.json")
+        // 指纹须在写请求前捕获:桥若在捕获前就回了结果,新结果指纹会被
+        // 当成旧的跳过,白等到 500ms 强制读。
+        val resultFile = File(bridge, "tree-$displayId.json")
+        var seenStamp = fileStamp(resultFile)
+        var lastForcedReadMs = System.currentTimeMillis()
         runCatching {
             bridge.mkdirs()
             // 复审修复：请求含输入文本明文，写入即桥权限（0660，清 other
             // 位），不再只 setReadable(true,true) 补 owner 位。
             writeTextAtomicBridgePair(reqFile, req.toString(), "tree")
         }.onFailure { return null }
-        val resultFile = File(bridge, "tree-$displayId.json")
         // 输入动作等待上限 10s:桥线程串行走查,重应用(Douyin 等)单次走查
         // 实测可达 15s 级排队;旧 4s 在并行争用下必超时并触发 type 回退
         // 放大(2026-12-16 早卡)。截图已走快速通道,不再被桥等待堵住。
         val deadline = System.currentTimeMillis() + 10_000
         while (System.currentTimeMillis() < deadline) {
+            val stamp = fileStamp(resultFile)
+            val nowMs = System.currentTimeMillis()
+            if (stamp == seenStamp && nowMs - lastForcedReadMs < 500) {
+                Thread.sleep(15)
+                continue
+            }
+            seenStamp = stamp
+            lastForcedReadMs = nowMs
             val raw = runCatching { resultFile.readText() }.getOrNull()
             if (raw != null && raw.contains(requestId)) {
                 val json = runCatching { JSONObject(raw) }.getOrNull()
@@ -1895,6 +1913,10 @@ object MikaCtl {
             .put("requestId", requestId)
             .put("displayId", displayId)
             .put("requestedAtMs", System.currentTimeMillis())
+        // 指纹须在写请求前捕获,理由同 bridgeInputAction。
+        val resultFile = File(bridge, "tree-$displayId.json")
+        var seenStamp = fileStamp(resultFile)
+        var lastForcedReadMs = System.currentTimeMillis()
         runCatching {
             bridge.mkdirs()
             val reqFile = File(bridge, "tree-request.json")
@@ -1904,9 +1926,16 @@ object MikaCtl {
             writeTextAtomicBridgePair(reqFile, req.toString(), "tree")
         }.onFailure { throw TreeException("write tree request failed: ${it.message}") }
         log("tree request written: bridge=" + bridge.absolutePath + " requestId=$requestId displayId=$displayId svcPid=$svcPid")
-        val resultFile = File(bridge, "tree-$displayId.json")
         val deadline = System.currentTimeMillis() + waitMs
         while (System.currentTimeMillis() < deadline) {
+            val stamp = fileStamp(resultFile)
+            val nowMs = System.currentTimeMillis()
+            if (stamp == seenStamp && nowMs - lastForcedReadMs < 500) {
+                Thread.sleep(15)
+                continue
+            }
+            seenStamp = stamp
+            lastForcedReadMs = nowMs
             val text = runCatching { resultFile.readText() }.getOrNull()
             // 先用原文子串认请求号,命中才整串解析(核心打磨第 5 项):结果文件里
             // request_id 在末尾,新结果没落盘前文件里是上一份旧结果,原写法每轮
@@ -1935,11 +1964,14 @@ object MikaCtl {
     private fun tree(displayId: Int): String {
         // 主屏(0)不在守护进程的虚拟屏表里,但无障碍桥能按 display 过滤到主屏窗口,不做此校验
         if (displayId != 0) requireDisplay(displayId)
+        val fetchStartMs = System.currentTimeMillis()
         val (json, text) = try {
             fetchTreeJson(displayId, TREE_WAIT_MS)
         } catch (e: TreeException) {
             return errorJson(e.message ?: "tree failed")
         }
+        val fetchMs = System.currentTimeMillis() - fetchStartMs
+        val syncStartMs = System.currentTimeMillis()
         val pkg = appPackage ?: return errorJson("mika app package not found")
         val bridge = File("/sdcard/Android/data/$pkg/files/bridge")
         val jsonOut = File(BASE, "tree-$displayId.json")
@@ -1952,6 +1984,13 @@ object MikaCtl {
             txtOut.writeText(renderTree(json))
             restrictToOwner(txtOut)
         }
+        // 紧凑版同步(设备侧直出,见 TreeBridge.renderCompact):桥里没有
+        // (旧版 App)就删掉 BASE 里的旧份,通道侧据此回退整树解析,
+        // 绝不让上一份紧凑文本冒充本次结果。
+        val compactOut = File(BASE, "tree-$displayId.compact.txt")
+        val compact = runCatching { File(bridge, "tree-$displayId.compact.txt").readText() }.getOrNull()
+        if (compact != null) writeTextAtomicRestricted(compactOut, compact, "tree")
+        else runCatching { compactOut.delete() }
         val winCount = json.optJSONArray("windows")?.length() ?: 0
         // 响应带真实包名数据（S1）：packages 为树内全部节点包名，foregroundPackage
         // 为活动/焦点窗口根包名，供通道侧做敏感复核，不再只有文件路径。
@@ -1962,9 +2001,17 @@ object MikaCtl {
             "displayId" to displayId,
             "jsonPath" to jsonOut.absolutePath,
             "txtPath" to txtOut.absolutePath,
+            "compactPath" to if (compact != null) compactOut.absolutePath else "",
             "windows" to winCount,
             "packages" to JSONArray(pkgs),
             "foregroundPackage" to (fg ?: ""),
+            // 分段打点(感知优化):fetch=写请求到结果落盘(含桥等待+走查),
+            // capture=桥内纯走查,sync=同步副本+包名扫描;真机对比看这三段。
+            "fetchMs" to fetchMs,
+            "captureMs" to json.optLong("capture_ms", -1L),
+            "syncMs" to (System.currentTimeMillis() - syncStartMs),
+            "jsonBytes" to text.length,
+            "compactBytes" to (compact?.length ?: -1),
         )
     }
 
@@ -2319,6 +2366,7 @@ object MikaCtl {
             return okJson("displayId" to 0, "path" to out.absolutePath, "bytes" to bytes.size)
         }
         val ad = requireDisplay(id)
+        val shotStartMs = System.currentTimeMillis()
         var png: ByteArray? = null
         // 刚建屏/刚启动 App 时可能还没帧:等一小会儿再放弃
         for (i in 0 until 20) {
@@ -2327,11 +2375,16 @@ object MikaCtl {
             Thread.sleep(150)
         }
         if (png == null) return errorJson("no frame yet on display $id")
+        val frameWaitMs = System.currentTimeMillis() - shotStartMs
         val out = File(BASE, "shot-$id.png")
         writeBytesAtomic(out, png, "shot")
         if (out.length() != png.size.toLong()) return errorJson("shot write failed")
         writeBytesAtomic(latestPngFile, png, "shot")
-        return okJson("displayId" to id, "path" to out.absolutePath, "bytes" to png.size)
+        return okJson(
+            "displayId" to id, "path" to out.absolutePath, "bytes" to png.size,
+            "frameWaitMs" to frameWaitMs,
+            "totalMs" to (System.currentTimeMillis() - shotStartMs),
+        )
     }
 
     /** 主屏抓帧:先走 raw 路径,失败回退 PNG 路径(见各自注释)。 */
@@ -2434,6 +2487,7 @@ object MikaCtl {
      * 电脑侧据此跳过拉取。返回的 origWidth/origHeight 是原始尺寸,供电脑侧把小图坐标换算回点击坐标。
      */
     private fun shotJpeg(tokens: List<String>): String {
+        val shotStartMs = System.currentTimeMillis()
         val id = tokens.getOrNull(1)?.toIntOrNull() ?: return errorJson("bad displayId")
         val maxWidth = (tokens.getOrNull(2)?.toIntOrNull() ?: 720).coerceIn(100, 4000)
         val quality = (tokens.getOrNull(3)?.toIntOrNull() ?: 60).coerceIn(10, 95)
@@ -2442,12 +2496,16 @@ object MikaCtl {
             val ow = bmp.width
             val oh = bmp.height
             val out = File(BASE, "shot-0.jpg")
+            val encodeStartMs = System.currentTimeMillis()
             val (w, h, size) = encodeScaledJpeg(bmp, maxWidth, quality, out)
+            val encodeMs = System.currentTimeMillis() - encodeStartMs
             bmp.recycle()
             if (out.length() != size.toLong()) return errorJson("shot write failed")
             return okJson(
                 "displayId" to 0, "path" to out.absolutePath, "bytes" to size,
                 "width" to w, "height" to h, "origWidth" to ow, "origHeight" to oh,
+                "captureMs" to (encodeStartMs - shotStartMs), "encodeMs" to encodeMs,
+                "totalMs" to (System.currentTimeMillis() - shotStartMs),
             )
         }
         val ad = requireDisplay(id)
@@ -2462,7 +2520,8 @@ object MikaCtl {
                 val cachedFile = File(BASE, "shot-$id.jpg")
                 if (cached != null && cachedFile.isFile &&
                     cachedFile.length() == cached.optLong("bytes", -1L)) {
-                    return cached.toString()
+                    return JSONObject(cached.toString())
+                        .put("totalMs", System.currentTimeMillis() - shotStartMs).toString()
                 }
             }
         }
@@ -2473,10 +2532,13 @@ object MikaCtl {
             Thread.sleep(150)
         }
         if (bmp == null) return errorJson("no frame yet on display $id")
+        val frameWaitMs = System.currentTimeMillis() - shotStartMs
         val ow = bmp.width
         val oh = bmp.height
         val out = File(BASE, "shot-$id.jpg")
+        val encodeStartMs = System.currentTimeMillis()
         val (w, h, size) = encodeScaledJpeg(bmp, maxWidth, quality, out)
+        val encodeMs = System.currentTimeMillis() - encodeStartMs
         bmp.recycle()
         if (out.length() != size.toLong()) return errorJson("shot write failed")
         val meta = JSONObject()
@@ -2488,6 +2550,9 @@ object MikaCtl {
             .put("height", h)
             .put("origWidth", ow)
             .put("origHeight", oh)
+            .put("frameWaitMs", frameWaitMs)
+            .put("encodeMs", encodeMs)
+            .put("totalMs", System.currentTimeMillis() - shotStartMs)
         if (stamp != null) {
             synchronized(lastJpegMeta) {
                 lastJpegStamp[id] = stamp
