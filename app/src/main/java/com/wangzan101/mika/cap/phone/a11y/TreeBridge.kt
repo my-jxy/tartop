@@ -26,15 +26,20 @@ import java.io.File
  * 在 HyperOS 4 / Android 17 上那个子进程连接后约 0.5 秒被系统 SIGKILL、无任何输出;
  * 无障碍服务是 Mika 在产线里一直用的读屏路径,稳定得多。
  *
- * 空闲开销:只有一个 FileObserver 盯桥目录,外加每 2 秒一次的兜底存在性检查
- * (FUSE 上 inotify 不一定可靠),不读屏、不查系统状态;只有请求到达时才走查一次。
+ * 空闲开销:只有一个 FileObserver 盯桥目录,外加自适应兜底存在性检查
+ * (FUSE 上 inotify 不一定可靠):最近 2 分钟内有过请求时每 100ms 查一次
+ * (智能体连着读树的时段,漏事件也只多等约 50ms),久无请求降到每 500ms
+ * 一次(只做一次 stat,不读屏、不查系统状态);只有请求到达时才走查一次。
  * 服务连接/断开时在同目录维护 a11y-status.json,守护进程据此在服务未启用时快速报错。
  */
 object TreeBridge {
     private const val TAG = "MikaTreeBridge"
     private const val REQUEST_NAME = "tree-request.json"
     private const val STATUS_NAME = "a11y-status.json"
-    private const val FALLBACK_POLL_MS = 2_000L
+    /** 兜底轮询:活跃窗内 100ms(漏事件平均多等约 50ms),久空闲 500ms 省电。 */
+    private const val FAST_POLL_MS = 100L
+    private const val IDLE_POLL_MS = 500L
+    private const val FAST_WINDOW_MS = 120_000L
 
     /** 服务刚连上时可能撞见上一轮残留的请求:超过这个岁数的不再处理(守护进程早已超时放弃)。 */
     private const val STALE_REQUEST_MS = 60_000L
@@ -42,7 +47,12 @@ object TreeBridge {
     /** 启用本服务所需的确切组件名(拼进 enabled_accessibility_services 设置项)。 */
     const val COMPONENT = "com.an.tartop/com.wangzan101.mika.a11y.MikaAccessibilityService"
 
-    private val prettyJson = Json { prettyPrint = true }
+    // 结果 JSON 不再 prettyPrint:整树缩进排版让文件涨数倍,写盘/守护进程
+    // 整串重读/解析都跟着慢;人读有 .txt/.compact.txt,JSON 只给机器解析。
+    private val compactJson = Json
+
+    /** 最近一次处理请求的时刻(自适应轮询的活跃窗判定)。 */
+    @Volatile private var lastActivityMs = 0L
 
     @Volatile private var service: ScreenAccessibility? = null
     @Volatile private var bridgeDir: File? = null
@@ -70,6 +80,7 @@ object TreeBridge {
         handler = h
         // 兜底:FUSE 上 FileObserver 可能漏事件,低频查一次请求文件在不在;服务停了就退出循环。
         // 先挂轮询再挂观察者:观察者建不起来也不能把整座桥带走,光轮询一条就够用。
+        lastActivityMs = System.currentTimeMillis()
         h.post(object : Runnable {
             private var first = true
             override fun run() {
@@ -79,7 +90,8 @@ object TreeBridge {
                     Log.i(TAG, "fallback poll alive: dir=" + dir.absolutePath)
                 }
                 handleRequest()
-                h.postDelayed(this, FALLBACK_POLL_MS)
+                val active = System.currentTimeMillis() - lastActivityMs < FAST_WINDOW_MS
+                h.postDelayed(this, if (active) FAST_POLL_MS else IDLE_POLL_MS)
             }
         })
         runCatching {
@@ -116,6 +128,7 @@ object TreeBridge {
         val dir = bridgeDir ?: return
         val reqFile = File(dir, REQUEST_NAME)
         if (!reqFile.exists()) return
+        lastActivityMs = System.currentTimeMillis()
         Log.i(TAG, "request detected: path=" + reqFile.absolutePath + " size=" + reqFile.length() + " modified=" + reqFile.lastModified())
         val text = try {
             reqFile.readText()
@@ -161,10 +174,12 @@ object TreeBridge {
             return
         }
         val result = try {
+            val captureStartMs = System.currentTimeMillis()
             val windows = svc.windowsOn(displayId)
             val capture = ScreenInspect.captureForDisplay(displayId, windows)
+            val captureMs = System.currentTimeMillis() - captureStartMs
             val nodeCount = (capture["node_count"] as? JsonPrimitive)?.intOrNull ?: -1
-            Log.i(TAG, "capture done: displayId=$displayId windows=" + windows.size + " nodes=$nodeCount")
+            Log.i(TAG, "capture done: displayId=$displayId windows=" + windows.size + " nodes=$nodeCount captureMs=$captureMs")
             if (windows.isEmpty()) {
                 errorResult(displayId, requestId, "no_windows")
             } else {
@@ -172,6 +187,7 @@ object TreeBridge {
                     capture + mapOf(
                         "request_id" to JsonPrimitive(requestId),
                         "captured_at_ms" to JsonPrimitive(System.currentTimeMillis()),
+                        "capture_ms" to JsonPrimitive(captureMs),
                     ),
                 )
             }
@@ -385,12 +401,69 @@ object TreeBridge {
      *  other 位),不再全局放宽靠守护进程事后擦除(擦除保留作纵深)。 */
     private fun writeResult(dir: File, displayId: Int, result: JsonObject) {
         runCatching {
+            val writeStartMs = System.currentTimeMillis()
             val jsonFile = File(dir, "tree-$displayId.json")
             val txtFile = File(dir, "tree-$displayId.txt")
-            writeTextAtomicRestricted(jsonFile, prettyJson.encodeToString(JsonObject.serializer(), result))
+            val compactFile = File(dir, "tree-$displayId.compact.txt")
+            writeTextAtomicRestricted(jsonFile, compactJson.encodeToString(JsonObject.serializer(), result))
             writeTextAtomicRestricted(txtFile, renderTree(result))
-            Log.i(TAG, "result written: json=" + jsonFile.absolutePath + " bytes=" + jsonFile.length())
+            // 紧凑版设备侧直出(与 tools/tree-compact.py、通道 Go compactTree
+            // 同口径):通道 format=compact 直接读它,不再整树 JSON 解析一遍。
+            writeTextAtomicRestricted(compactFile, renderCompact(result))
+            Log.i(TAG, "result written: json=" + jsonFile.absolutePath + " bytes=" + jsonFile.length() +
+                " compactBytes=" + compactFile.length() + " writeMs=" + (System.currentTimeMillis() - writeStartMs))
         }.onFailure { Log.e(TAG, "write tree result failed", it) }
+    }
+
+    /** 紧凑文本:只留有文字/描述或可点/可编辑/可滚动的可见节点,每行带
+     *  序号、类名简写、中心坐标与 bounds(口径同 tree-compact.py)。 */
+    private fun renderCompact(result: JsonObject): String {
+        val sb = StringBuilder()
+        val windows = result["windows"] as? JsonArray ?: return ""
+        var idx = 0
+        for (el in windows) {
+            val w = el as? JsonObject ?: continue
+            sb.append("== window id=").append(w.intOr("id"))
+                .append(" type=").append(w.intOr("type"))
+                .append(" title=\"").append(w.strOr("title")).append('"')
+                .append(" active=").append(w.boolOr("active"))
+                .append(" focused=").append(w.boolOr("focused")).append('\n')
+            (w["root"] as? JsonObject)?.let { idx = renderCompactNode(sb, it, idx) }
+        }
+        return sb.toString().trimEnd('\n')
+    }
+
+    private fun renderCompactNode(sb: StringBuilder, node: JsonObject, startIdx: Int): Int {
+        var idx = startIdx
+        val text = node.strOr("text").trim()
+        val desc = node.strOr("description").trim()
+        val clickable = node.boolOr("clickable")
+        val editable = node.boolOr("editable")
+        val scrollable = node.boolOr("scrollable")
+        val bounds = (node["bounds"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.intOrNull }
+        val keep = text.isNotEmpty() || desc.isNotEmpty() || clickable || editable || scrollable
+        if (keep && node.boolOr("visible", true) && bounds != null && bounds.size == 4) {
+            val (l, t, r, b) = bounds
+            val cls = node.strOr("class").substringAfterLast('.').ifEmpty { "?" }
+            sb.append('[').append(idx).append("] ").append(cls)
+            val label = text.ifEmpty { desc }
+            if (label.isNotEmpty()) sb.append(" \"").append(label).append('"')
+            if (desc.isNotEmpty() && text.isNotEmpty()) sb.append(" desc=\"").append(desc).append('"')
+            sb.append(" @").append((l + r) / 2).append(',').append((t + b) / 2)
+            val flags = mutableListOf<String>()
+            if (clickable) flags += "clickable"
+            if (editable) flags += "editable"
+            if (scrollable) flags += "scrollable"
+            if (node.boolOr("password")) flags += "password"
+            if (!node.boolOr("enabled", true)) flags += "disabled"
+            if (flags.isNotEmpty()) sb.append(' ').append(flags.joinToString(" "))
+            sb.append(" bounds=").append(l).append(',').append(t).append(',').append(r).append(',').append(b)
+            sb.append('\n')
+            idx++
+        }
+        val children = node["children"] as? JsonArray ?: return idx
+        for (el in children) (el as? JsonObject)?.let { idx = renderCompactNode(sb, it, idx) }
+        return idx
     }
 
     private fun deleteRequest(reqFile: File) {

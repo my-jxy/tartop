@@ -381,6 +381,14 @@ func init() {
 				if format == "" {
 					format = "compact"
 				}
+				// compact 优先读设备侧直出的紧凑文本（TreeBridge.renderCompact，
+				// 与 compactTree 同口径），省整树 JSON 解析；旧版 App/守护进程
+				// 没有这份文件时回退读 JSON 现压，不冒充、不报错。
+				if format == "compact" {
+					if data, _, status, _ := readChannelFile(tok, "tree-"+disp+".compact.txt"); status == http.StatusOK && len(data) > 0 {
+						return []map[string]any{{"type": "text", "text": string(data)}}, false
+					}
+				}
 				name := "tree-" + disp + ".json"
 				if format == "text" {
 					name = "tree-" + disp + ".txt"

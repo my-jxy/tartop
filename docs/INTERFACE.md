@@ -74,7 +74,7 @@ mikaop ping    # {"ok":true,"pid":12345,"displays":[]}
 | `closeall` | — | 关全部虚拟屏 |
 | `launch` | `<displayId> <包名>` | 在虚拟屏启动应用，返回 `code`（见下） |
 | `top` | `<displayId>` | 这块屏最上面的 Activity 与 taskId |
-| `tree` | `<displayId>` | 读无障碍控件树，落盘 JSON + 文本版，返回路径 |
+| `tree` | `<displayId>` | 读无障碍控件树，落盘 JSON（紧凑排版）+ 文本版 + 紧凑版，返回路径与分段耗时 |
 | `shot` / `shotjpg` | `<displayId> [宽] [质量]` | 瘦身截图（缩放+JPEG），默认宽 720、质量 60 |
 | `shotfull` | `<displayId>` | 全图 PNG，只在取证时用 |
 | `shrink` | `<图片路径> [宽] [质量]` | 把已有图片瘦身成同名 `.jpg` |
@@ -151,10 +151,16 @@ display id 关掉别人的屏、不带 `--session` 的 `closeall` 关全部。
   节点含 `package/class/resource_id/text/description/password/bounds/
   clickable/editable/enabled/visible/children`。密码框及其子树不输出文字。
   节点数上限 2500、深度 60。主屏（0）也能读。读树依赖无障碍服务已启用，
-  没启用时报 `accessibility service not enabled`。
+  没启用时报 `accessibility service not enabled`。回执另带分段打点
+  `fetchMs`（写请求到结果落盘）/`captureMs`（桥内纯走查）/`syncMs`
+  （同步副本）与 `jsonBytes`/`compactBytes`；紧凑文本设备侧直出
+  `tree-<id>.compact.txt`（与 `tools/tree-compact.py` 同口径），通道
+  `tartop_tree format=compact` 直接读它，旧版无此文件时回退整树解析。
 - `shot` 返回小图尺寸和原始尺寸（`width/height`、`origWidth/origHeight`），
   在小图上量的坐标按比例换算回原始坐标再点。虚拟屏画面和参数都没变时
-  返回 `"unchanged":true`，可以跳过拉图。刚开屏还没帧时自动等约 3 秒，
+  返回 `"unchanged":true`，可以跳过拉图。回执带分段打点
+  `frameWaitMs`/`encodeMs`/`totalMs`（主屏为 `captureMs`/`encodeMs`/`totalMs`）。
+  刚开屏还没帧时自动等约 3 秒，
   仍无帧返回 `{"ok":false,"error":"no frame yet..."}`。
 - 输入命令（tap/swipe/key/type）只认虚拟屏，`tap 0` 报
   `no such display: 0`。主屏手势走 adbd 的 `input` 命令，

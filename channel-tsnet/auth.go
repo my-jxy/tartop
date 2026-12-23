@@ -722,16 +722,20 @@ func verifyTreeArtifacts(disp string) (string, bool) {
 	if err != nil {
 		_ = os.Remove(jsonPath)
 		_ = os.Remove(filepath.Join(treeBridgeDir(), "tree-"+disp+".txt"))
+		_ = os.Remove(filepath.Join(treeBridgeDir(), "tree-"+disp+".compact.txt"))
 		_ = os.Remove(filepath.Join(mikaopBase, "tree-"+disp+".json"))
 		_ = os.Remove(filepath.Join(mikaopBase, "tree-"+disp+".txt"))
+		_ = os.Remove(filepath.Join(mikaopBase, "tree-"+disp+".compact.txt"))
 		return "", false
 	}
 	for _, p := range pkgs {
 		if _, hit := sensitiveApp(p); hit {
 			_ = os.Remove(jsonPath)
 			_ = os.Remove(filepath.Join(treeBridgeDir(), "tree-"+disp+".txt"))
+			_ = os.Remove(filepath.Join(treeBridgeDir(), "tree-"+disp+".compact.txt"))
 			_ = os.Remove(filepath.Join(mikaopBase, "tree-"+disp+".json"))
 			_ = os.Remove(filepath.Join(mikaopBase, "tree-"+disp+".txt"))
+			_ = os.Remove(filepath.Join(mikaopBase, "tree-"+disp+".compact.txt"))
 			return p, false
 		}
 	}
