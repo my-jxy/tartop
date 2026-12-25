@@ -29,7 +29,9 @@
 
 - 手机上跑一个 shell 身份（uid 2000）的守护进程，电脑侧用一次性客户端发命令。
   两者都是 `app_process` 跑同一个入口类：参数 `daemon` 是守护进程，
-  其余参数是客户端命令。
+  其余参数是客户端命令。配了通道时电脑侧也可经常驻长连接转发
+  （`tools/resident.py`，见 phone.sh 节「常驻长连接」），消一次性
+  客户端冷启动，守护进程命令语义不变。
 - 守护进程在自己进程内持有操控层，不依赖 App 界面进程，App 没打开也能用。
 - 命令通道是文件：客户端把命令写进 `/data/local/tmp/mikaop/req/`，
   守护进程轮询执行（约 100ms），结果以单行 JSON 写回 `resp/`，
@@ -220,6 +222,7 @@ USB 插线自动识别唯一设备；无线调试先 `pair` 再 `connect`
 | `pulse <动作> [目标] [end]` | 主屏动作脉冲 |
 | `down [--disconnect]` | 收尾：关虚拟屏 → 停守护进程（自动收岛）。默认不断 adb（下次 up 更快），`--disconnect` 才断开并忘掉记住的地址 |
 | `lock status\|acquire\|release` | 会话注册表查看/占位/释放（一般由 up/down 自动做，排查并行冲突时用） |
+| `resident start\|stop\|status` | 电脑侧常驻长连接进程启停/状态（见下节；一般自动拉起，不用手动） |
 
 多会话（电脑侧）：环境变量 `TARTOP_SESSION` 给任务起名
 （缺省 `adhoc`），`TARTOP_CLASS=parallel|exclusive`（缺省
@@ -236,6 +239,48 @@ parallel），`TARTOP_PRIORITY` 岛优先级，`TARTOP_LOCK_WAIT`
 
 `tree` 的紧凑文本由同目录 `tools/tree-compact.py` 生成；
 要原始 JSON 直接读 `/tmp/phone-tree-<id>.json`，别改脚本输出口径。
+
+### 常驻长连接（电脑侧，可选）
+
+旧路径每条命令都新起 `adb shell` + 远端 `pm path` + `app_process`
+一次性客户端，冷启动约 330ms 占端到端大头（2026-12-24 真机分段
+实测：设备桥本身约 52ms）。配了通道地址与令牌后，`phone.sh` 的
+白名单命令改经常驻进程 `tools/resident.py` 转发：常驻进程持有到
+手机通道 `/cmd` 的 HTTP keep-alive 长连接，`phone.sh` 经本地 Unix
+socket（状态目录 `resident.sock`，0600）把命令交给它，`tree`/`shot`
+产物经通道 `/file` 拉回本地。鉴权、令牌分级、敏感禁区、暂停、
+限额仍全部由通道 HTTP 层执行，常驻层只转发、不缓存产物；会话
+touch/acquire 由常驻侧按同一注册表格式做，`--session/--priority`
+透传守护进程。心跳默认 60s（拉长省电，只保活探活），空闲默认
+600s 自动退出。
+
+配置（二选一）：环境变量 `TARTOP_CHANNEL_URL`（如
+`http://100.x.y.z:端口`）+ `TARTOP_TOKEN_FILE`，或状态目录下
+`channel-url` / `channel-token` 文件。令牌文件权限必须 0600，
+过宽拒绝启动；令牌不进日志与进程参数。`TARTOP_RESIDENT=0`
+禁用（全走旧 adb 路径），`TARTOP_RESIDENT_AUTOSTART=0` 不自动
+拉起，`TARTOP_RESIDENT_HEARTBEAT` / `TARTOP_RESIDENT_IDLE`
+调心跳/空闲退出秒数。常驻不在时首条命令自动拉起；
+`phone.sh resident start|stop|status` 手动管理，`status` 也会
+带一行常驻状态。
+
+回退口径（防重复执行与防绕过）：
+
+- 命令还没发出去就失败（未配置、常驻拉不起、连不上通道）：
+  自动回退旧 adb 路径，命令面不变。
+- 命令已发出但没拿到响应（超时/连接中断）：**不回退**，报
+  `ok:false`——命令可能已在手机上执行，回退重发会让 tap/type
+  执行两次；先 `ping`/`tree` 确认状态再决定是否重发。
+- 通道明确拒绝（401 令牌、403 敏感/暂停/只读越权、`/file`
+  归属/敏感复核拒绝）：原样透传拒绝，**不回退 adb**，避免
+  绕过通道的敏感与暂停守卫。
+- 不经通道的命令仍走 adb：`stop`（在 `down` 里）、`record`、
+  `recipe`、`up`/`down`/`status`/`pair`/`connect`（生命周期命令，
+  避免常驻侧会话 touch 在 `down` 释放后重建会话），以及
+  `tree`/`shot` 主屏（id=0，`/file` 不开放主屏产物）。
+
+纯电脑侧改动，不涉及装机界面与手机侧代码；设备侧文件桥轮询
+（约 100ms）仍在，端到端收益以真机分段对比为准。
 
 ## 通道 MCP 接口（无电脑通道）
 

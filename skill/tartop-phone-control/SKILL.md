@@ -19,6 +19,12 @@ description: 用挞控（com.an.tartop）操控安卓手机：虚拟屏优先、
   见「无电脑通道：Muse 带装」与「MCP 使用」。
 - **adb 通道（兜底）**：电脑侧经 adb 发命令（`tools/phone.sh`）。
   适合已有常开电脑或 root 通道的用户。见「带着用户启用」与「首次启用」。
+  配了无电脑通道地址与令牌时，`phone.sh` 白名单命令优先经常驻
+  长连接（`tools/resident.py`）转发通道 `/cmd`，消每条命令的
+  adb + 一次性客户端冷启动；未发送失败自动回退 adb，已发送
+  无响应不回退（防 tap/type 重复执行，先 ping/tree 确认再重发），
+  通道明确拒绝（敏感/暂停/令牌）不回退 adb 绕过。配置与口径
+  见 INTERFACE「常驻长连接」。
 
 两条路线共用同一个守护进程、同一套命令与规矩；区别只在命令怎么送到
 手机。无电脑通道的鉴权是配对令牌分级，adb 通道靠 adb 连接本身。
@@ -626,6 +632,7 @@ $PS waitfor <id> 8000 目标文字  # 等文字出现（自动转）
 $PS recipe run <配方>    # 设备侧回放（同步走 recipes/run.py）
 $PS record start         # 录制草稿（stop/status 同理）
 $PS down                 # 收尾（默认不断 adb，--disconnect 才断）
+$PS resident status      # 常驻长连接状态（start/stop 同理，一般自动拉起）
 ```
 
 直调守护进程（open/launch/tap/swipe/type/key/waitfor/record/recipe/close）：

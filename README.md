@@ -30,7 +30,7 @@ Muse 在云端，手机在局域网和 NAT 后面，云端够不着手机，先�
 
 ### adb 通道（兜底）
 
-已有常开电脑或 root 通道的，可以走 adb 路线：电脑侧经 adb 发命令，入口是 `tools/phone.sh`。
+已有常开电脑或 root 通道的，可以走 adb 路线：电脑侧经 adb 发命令，入口是 `tools/phone.sh`。配了无电脑通道地址与令牌后，`phone.sh` 还能经常驻长连接（`tools/resident.py`，自动拉起、空闲自动退出）把白名单命令转发到手机通道，省掉每条命令的 adb + 一次性客户端冷启动；连不上自动回退 adb，通道明确拒绝（敏感/暂停）不回退。配置与回退口径见 `docs/INTERFACE.md`「常驻长连接」。
 
 - **root 同款（已实测）**：手机 root 装 TailMate（Native TUN，不占 VPN 槽位）进 tailnet，VD-dropbear 开 SSH，云端转发 adb。适合有 root、能装 KernelSU 模块的人。
 - **常开电脑中继（没 root）**：电脑装 Tailscale、开 SSH、装 adb，手机 USB 或无线调试连电脑；Muse 内置 Tailscale 出批准链接，你用自己账号批准名为 `muse` 的设备，之后 Muse SSH 到电脑跑 `tools/phone.sh`。`phone.sh` 已真机验证；无线调试配对、USB 直连、其他机型未验证。Windows 中继同理（OpenSSH 服务器 + platform-tools，`phone.sh` 在 WSL/Git Bash 跑），未实测。

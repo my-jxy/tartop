@@ -21,17 +21,31 @@
 #   phone.sh close <id>             关虚拟屏
 #   phone.sh down [--disconnect]    收尾：关虚拟屏 → 停守护进程（自动收岛）→ mode 切回 virtual
 #                                   （root 写得进 mode.txt 就生效，普通 shell 写不进则忽略）
+#   phone.sh resident start|stop|status  电脑侧常驻长连接（见下）
 # 环境变量：ADB_BIN 指定 adb 路径；TARTOP_SERIAL（或 ANDROID_SERIAL）指定设备序列号/地址
 # （不指定时：优先用上次 connect 记住的地址，否则自动识别唯一在线设备）。
+# 常驻长连接（可选，消每次 adb+app_process 冷启动）：配置通道地址与令牌后，
+# 白名单命令优先经常驻进程转发到手机通道 /cmd，tree/shot 产物经 /file 拉回；
+# 未配置/连不上（命令未发送）自动回退旧 adb 路径，命令已发送无响应不回退
+# （防 tap/type 重复执行），通道明确拒绝（敏感/暂停/令牌）不回退。
+# 配置：TARTOP_CHANNEL_URL + TARTOP_TOKEN_FILE（令牌文件须 0600），或状态目录
+# 下 channel-url / channel-token 文件。TARTOP_RESIDENT=0 禁用；
+# TARTOP_RESIDENT_HEARTBEAT 心跳秒（默认 60）；TARTOP_RESIDENT_IDLE
+# 空闲自动退出秒（默认 600）。stop/record/recipe 与 tree/shot 主屏（id=0）
+# 不经通道，仍走 adb。
 set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ADB="${ADB_BIN:-adb}"
 CTL="com.wangzan101.mika.shell.MikaCtlMain"
-STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/tartop"
+STATE_DIR="${TARTOP_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tartop}"
 STATE_FILE="$STATE_DIR/phone-serial"
 mkdir -p "$STATE_DIR"
 
-command -v "$ADB" >/dev/null 2>&1 || { echo "找不到 adb：装 Android platform-tools，或用 ADB_BIN 指定路径" >&2; exit 1; }
+# adb 改懒加载：配了常驻通道时白名单命令不碰 adb（连探活都省），
+# 真要用 adb 路径时才检查/解析设备，旧行为不变。
+ensure_adb() {
+  command -v "$ADB" >/dev/null 2>&1 || { echo "找不到 adb：装 Android platform-tools，或用 ADB_BIN 指定路径" >&2; exit 1; }
+}
 
 resolve_serial() {
   if [ -n "${TARTOP_SERIAL:-}" ]; then echo "$TARTOP_SERIAL"; return; fi
@@ -47,12 +61,61 @@ resolve_serial() {
   echo ""
 }
 
-SER="$(resolve_serial)"
+SER=""
+SER_RESOLVED=""
 need_serial() {
+  ensure_adb
+  if [ -z "$SER_RESOLVED" ]; then SER="$(resolve_serial)"; SER_RESOLVED=1; fi
   [ -n "$SER" ] || { echo "没连上手机：USB 插线并允许调试，或先 phone.sh pair/connect 无线调试；多台设备时用 TARTOP_SERIAL（或 ANDROID_SERIAL）指定" >&2; exit 1; }
 }
 
-mika() { # 经 adbd shell 调挞控客户端（守护进程必须走 shell 上下文）
+# ---------- 常驻长连接 ----------
+RESIDENT_PY="$SCRIPT_DIR/resident.py"
+# 上一条 mika 命令实际走的路（resident|adb）记标记文件：mika 多在 $() 子
+# shell 里跑，变量传不回来，fetch 靠标记选拉取方式（防通道拒绝后 adb 绕过复核）
+MIKA_VIA_FILE="$STATE_DIR/.mika-via.$$"
+trap 'rm -f "$MIKA_VIA_FILE"' EXIT
+mika_via() { cat "$MIKA_VIA_FILE" 2>/dev/null || echo adb; }
+resident_configured() {
+  [ "${TARTOP_RESIDENT:-1}" != "0" ] && [ -f "$RESIDENT_PY" ] || return 1
+  { [ -n "${TARTOP_CHANNEL_URL:-}" ] || [ -f "$STATE_DIR/channel-url" ]; } \
+    && { [ -n "${TARTOP_TOKEN_FILE:-}" ] || [ -f "$STATE_DIR/channel-token" ]; }
+}
+# 命令是否可经常驻通道（与 channel-tsnet 白名单对齐；tree/shot 主屏产物
+# /file 不开放，主屏仍走 adb）
+resident_routable() { # $1=命令名 $2=displayId(可空)
+  case "$1" in
+    ping|open|close|closeall|launch|tap|swipe|type|key|top|waitfor|island|pulse|shrink) return 0 ;;
+    tree|shot|shotjpg|shotfull) [ "${2:-}" != "0" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+mika() { # 优先常驻长连接转发通道 /cmd；未发送失败回退 adbd shell 一次性客户端
+  local cmdname="${1%% *}" rest="${1#* }" disp=""
+  [ "$rest" != "$1" ] && disp="${rest%% *}"
+  if resident_configured && resident_routable "$cmdname" "$disp"; then
+    local out rc
+    set -f  # 关 glob：参数按空格拆分时不展开 * ? 等字符
+    # shellcheck disable=SC2086  # 参数均为单 token（数字/Base64/包名），按空格拆分与旧拼串等价
+    out="$(TARTOP_STATE_DIR="$STATE_DIR" python3 "$RESIDENT_PY" call \
+      --session "$SESSION" --priority "$SESS_PRIO" --class "$SESS_CLASS" \
+      --pid "${TARTOP_SESSION_PID:-$PPID}" -- $1)"; rc=$?
+    set +f
+    if [ "$rc" != "10" ]; then
+      printf resident > "$MIKA_VIA_FILE"
+      [ -n "$out" ] && printf '%s\n' "$out"
+      return "$rc"
+    fi
+    # rc=10：命令未发送（未配置/常驻拉不起/连不上通道），安全回退 adb；
+    # 顶层命令的会话心跳刚才没刷（原定常驻侧负责），回退前补刷一次。
+    # up/down 内部调用不补刷（down 已释放会话，补刷会把会话重建出来）
+    if [ -n "${SESS_TOUCH_DEFERRED:-}" ]; then
+      SESS_TOUCH_DEFERRED=""
+      sess_touch_or_acquire || { echo '{"ok":false,"step":"session-busy"}'; return 3; }
+    fi
+  fi
+  printf adb > "$MIKA_VIA_FILE"
   need_serial
   "$ADB" -s "$SER" shell "APK=\$(pm path com.an.tartop | sed 's/^package://'); CLASSPATH=\$APK app_process /system/bin $CTL $* --session $SESSION --priority $SESS_PRIO" 2>/dev/null
 }
@@ -179,8 +242,16 @@ sess_touch_or_acquire() {
 }
 
 
-fetch() { # fetch <手机路径> <本地路径> [raw|gz]，失败回退 adb pull
+fetch() { # fetch <手机路径> <本地路径> [raw|gz]
   local remote="$1" localf="$2" mode="${3:-raw}"
+  if [ "$(mika_via)" = "resident" ]; then
+    # 命令经通道执行的产物只经 /file 拉（归属+敏感复核在通道层）；
+    # 拉取失败不回退 adb pull，避免绕过复核
+    TARTOP_STATE_DIR="$STATE_DIR" python3 "$RESIDENT_PY" fetch \
+      "$(basename "$remote")" "$localf"
+    return $?
+  fi
+  need_serial
   if [ "$mode" = gz ]; then
     if "$ADB" -s "$SER" exec-out gzip -c "$remote" > "$localf.gz" 2>/dev/null \
        && gunzip -f "$localf.gz" 2>/dev/null && [ -s "$localf" ]; then return 0; fi
@@ -201,11 +272,31 @@ daemon_alive() {
 }
 
 case "${1:-}" in
-  pair|connect|status|up|down|lock) ;;
-  *) sess_touch_or_acquire || exit 3 ;;
+  pair|connect|status|up|down|lock|resident) ;;
+  *)
+    # 配了常驻且命令可走通道时，会话 touch/acquire 由常驻侧做（省一次
+    # python3 注册表调用）；回退 adb 时 mika() 内补刷。tree/shot 主屏
+    # 不走通道，照旧本地刷。
+    if resident_configured; then
+      case "${1:-}" in
+        tree|shot) if [ "${2:-}" = "0" ]; then sess_touch_or_acquire || exit 3; else SESS_TOUCH_DEFERRED=1; fi ;;
+        open|close|closeall|launch|tap|swipe|key|type|waitfor|step|pulse) SESS_TOUCH_DEFERRED=1 ;;
+        *) sess_touch_or_acquire || exit 3 ;;
+      esac
+    else
+      sess_touch_or_acquire || exit 3
+    fi
+    ;;
 esac
 
 case "${1:-}" in
+  resident)
+    case "${2:-status}" in
+      start|stop|status)
+        TARTOP_STATE_DIR="$STATE_DIR" python3 "$RESIDENT_PY" "${2:-status}" ;;
+      *) echo "usage: phone.sh resident start|stop|status" >&2; exit 2 ;;
+    esac
+    ;;
   lock)
     case "${2:-status}" in
       status) sess status ;;
@@ -217,10 +308,12 @@ case "${1:-}" in
   pair)
     ADDR="${2:?需要配对地址:端口（无线调试「使用配对码配对设备」里显示）}"
     CODE="${3:?需要配对码}"
+    ensure_adb
     "$ADB" pair "$ADDR" "$CODE"
     ;;
   connect)
     ADDR="${2:?需要连接地址:端口（无线调试主页面显示的 IP 地址和端口）}"
+    ensure_adb
     "$ADB" connect "$ADDR"
     if "$ADB" -s "$ADDR" shell true >/dev/null 2>&1; then
       printf '%s' "$ADDR" > "$STATE_FILE"
@@ -230,14 +323,31 @@ case "${1:-}" in
     fi
     ;;
   status)
+    if resident_configured; then
+      echo "常驻: $(TARTOP_STATE_DIR="$STATE_DIR" python3 "$RESIDENT_PY" status 2>/dev/null)"
+    fi
+    if ! command -v "$ADB" >/dev/null 2>&1; then
+      echo "找不到 adb（装 Android platform-tools，或用 ADB_BIN 指定路径）"
+      resident_configured && exit 0
+      exit 1
+    fi
     "$ADB" devices
-    if [ -z "$SER" ]; then echo "当前无可用设备"; exit 1; fi
+    SER="$(resolve_serial)"; SER_RESOLVED=1
+    if [ -z "$SER" ]; then
+      echo "当前无可用 adb 设备（配了常驻通道时白名单命令仍可走通道）"
+      resident_configured && exit 0
+      exit 1
+    fi
     echo "serial: $SER"
     echo "挞控: $("$ADB" -s "$SER" shell 'pm path com.an.tartop' 2>/dev/null || echo 未装)"
     echo "无障碍组件: $("$ADB" -s "$SER" shell 'settings get --user 0 secure enabled_accessibility_services' 2>/dev/null)"
+    # status/up/down 是 adb 生命周期命令,内部 mika 不走常驻:
+    # 避免常驻侧会话 touch 在 down 释放后重建会话、status 误占会话
+    TARTOP_RESIDENT=0
     if daemon_alive; then echo "守护进程: 在跑"; mika ping; else echo "守护进程: 没跑（phone.sh up 拉起）"; fi
     ;;
   up)
+    TARTOP_RESIDENT=0  # 生命周期命令走 adb,理由见 status 处注释
     need_serial
     if ! sess acquire >/dev/null; then
       echo '{"ok":false,"step":"session-busy"}'; exit 3
@@ -272,9 +382,13 @@ case "${1:-}" in
     if echo "$OUT" | grep -q '"unchanged":true' && [ -s "$LOCAL" ]; then
       echo "$OUT"; echo "local: $LOCAL（画面未变，未重新拉图）"; exit 0
     fi
-    fetch "/data/local/tmp/mikaop/shot-$ID.jpg" "$LOCAL" raw
+    fetch "/data/local/tmp/mikaop/shot-$ID.jpg" "$LOCAL" raw \
+      || { echo "截图拉取失败（见上）"; exit 1; }
     WANT="$(echo "$OUT" | grep -o '"bytes":[0-9]*' | grep -o '[0-9]*')"
     if [ -n "$WANT" ] && [ "$(stat -c%s "$LOCAL" 2>/dev/null || stat -f%z "$LOCAL" 2>/dev/null || echo 0)" != "$WANT" ]; then
+      if [ "$(mika_via)" = "resident" ]; then
+        echo "截图字节数与回执不符（期望 $WANT），通道拉取不回退 adb"; exit 1
+      fi
       "$ADB" -s "$SER" pull "/data/local/tmp/mikaop/shot-$ID.jpg" "$LOCAL" >/dev/null 2>&1
     fi
     echo "$OUT"; echo "local: $LOCAL"
@@ -290,8 +404,10 @@ case "${1:-}" in
     OUT="$(mika "tree $ID$EXTRA")"
     echo "$OUT" | grep -q '"ok":true' || { echo "${OUT:-tree 无输出（守护进程没在跑？先 phone.sh up）}"; exit 1; }
     LOCAL="/tmp/phone-tree-$ID.json"
-    fetch "/data/local/tmp/mikaop/tree-$ID.json" "$LOCAL" gz
-    if ! python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$LOCAL" 2>/dev/null; then
+    fetch "/data/local/tmp/mikaop/tree-$ID.json" "$LOCAL" gz \
+      || { echo "控件树拉取失败（见上）"; exit 1; }
+    if [ "$(mika_via)" != "resident" ] \
+       && ! python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$LOCAL" 2>/dev/null; then
       "$ADB" -s "$SER" pull "/data/local/tmp/mikaop/tree-$ID.json" "$LOCAL" >/dev/null 2>&1
     fi
     if [ -f "$SCRIPT_DIR/tree-compact.py" ]; then
@@ -371,6 +487,7 @@ case "${1:-}" in
     echo "$OUT" | grep -q '"ok":true'
     ;;
   down)
+    TARTOP_RESIDENT=0  # 生命周期命令走 adb,理由见 status 处注释
     need_serial
     # 只关本会话的屏;还有别的会话在跑就只释放本会话,不停守护进程。
     for DID in $(sess displays); do
@@ -402,7 +519,7 @@ case "${1:-}" in
     fi
     ;;
   *)
-    echo "usage: phone.sh pair <地址:端口> <配对码> | connect <地址:端口> | status | up '岛文字' | open | launch <id> <包名> | tree <id> | shot <id> | tap <id> <x> <y> | type <id> <文字> | waitfor <id> <超时ms> <文字...> | recipe run <配方> | record start|stop|status | step '步骤' | pulse <动作> [目标] [end] | play <路径> | close <id> | down [--disconnect]" >&2
+    echo "usage: phone.sh pair <地址:端口> <配对码> | connect <地址:端口> | status | up '岛文字' | open | launch <id> <包名> | tree <id> | shot <id> | tap <id> <x> <y> | type <id> <文字> | waitfor <id> <超时ms> <文字...> | recipe run <配方> | record start|stop|status | step '步骤' | pulse <动作> [目标] [end] | play <路径> | close <id> | down [--disconnect] | resident start|stop|status" >&2
     exit 2
     ;;
 esac
