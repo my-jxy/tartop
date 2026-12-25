@@ -282,20 +282,28 @@ object MikaCtl {
         }
     }
 
+    // 最近一次收到命令的时刻：活跃窗口内密轮询（提速②，固定 20ms 给每条
+    // 命令平均添 ~10ms 量化延迟），空闲回落 POLL_MS 省电。
+    @Volatile private var lastReqAtMs = 0L
+
     private fun pollLoop() {
         while (true) {
             try {
-                pollReqDir(REQ_DIR)
+                val gotMain = pollReqDir(REQ_DIR)
                 // 无电脑通道桥：App 进程被 SELinux 挡在 /data/local/tmp 外，
                 // 通道子进程把命令写进 App 专属外部目录的 mikaop-bridge/req，
                 // 守护进程同轮询执行；resp 回写主目录（App 能读、SELinux 只挡写）。
-                bridgeDir()?.let { bd -> pollReqDir(File(bd, "req"), isBridge = true) }
+                val gotBridge = bridgeDir()?.let { bd ->
+                    pollReqDir(File(bd, "req"), isBridge = true)
+                } ?: false
+                if (gotMain || gotBridge) lastReqAtMs = System.currentTimeMillis()
                 watchdogTick()
                 sweepBridgeResults()
             } catch (t: Throwable) {
                 Log.e(TAG, "poll failed", t)
             }
-            Thread.sleep(POLL_MS)
+            val active = System.currentTimeMillis() - lastReqAtMs < 1_000L
+            Thread.sleep(if (active) 5L else POLL_MS)
         }
     }
 
@@ -304,16 +312,19 @@ object MikaCtl {
         return File("/sdcard/Android/data/$pkg/files/mikaop-bridge")
     }
 
-    private fun pollReqDir(reqDir: File, isBridge: Boolean = false) {
+    /** 返回本轮是否处理了命令（供 pollLoop 自适应轮询间隔）。 */
+    private fun pollReqDir(reqDir: File, isBridge: Boolean = false): Boolean {
         // 按 mtime 先来先服务:旧版按文件名排序,请求号是 pid-毫秒,等于按
         // pid 字符串排队,多客户端时后到的低 pid 反而插队,顺序不可预期。
         val reqs = reqDir.listFiles { f -> f.name.startsWith("req-") && f.name.endsWith(".txt") }
             ?.sortedBy { it.lastModified() }.orEmpty()
+        var handled = false
         for (req in reqs) {
             val id = req.name.removePrefix("req-").removeSuffix(".txt")
             val line = runCatching { req.readText().trim() }.getOrNull().orEmpty()
             req.delete()
             if (line.isEmpty()) continue
+            handled = true
             if (isBridge) lastBridgeActivityMs = System.currentTimeMillis()
             val cmdName = line.substringBefore(' ')
             val dispatch: () -> String = {
@@ -333,6 +344,7 @@ object MikaCtl {
                 else -> writeResp(id, dispatch())
             }
         }
+        return handled
     }
 
     private fun writeResp(id: String, body: String) {

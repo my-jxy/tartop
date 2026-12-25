@@ -38,7 +38,7 @@
   客户端打印到 stdout，退出码 0=成功、1=失败（配方命令另有退出码，见「配方」）。
 - 截图、控件树、日志等产物都落在 `/data/local/tmp/mikaop/` 下。
 - 无电脑通道形态：App 侧拉起 tsnet 子进程（Go，`channel-tsnet/`），
-  手机作为尾网节点对外提供 HTTP 服务（`/cmd`、`/mcp`、`/file`、
+  手机作为尾网节点对外提供 HTTP 服务（`/cmd`、`/bin`、`/mcp`、`/file`、
   `/pair`、`/config/*`）。HTTP 层把命令转给同一个守护进程执行，
   鉴权（令牌分级、敏感禁区、暂停、限额）在 HTTP 层完成，
   守护进程命令语义不变。App 进程负责入网、配对码显示与配置应用。
@@ -281,6 +281,30 @@ touch/acquire 由常驻侧按同一注册表格式做，`--session/--priority`
 
 纯电脑侧改动，不涉及装机界面与手机侧代码；设备侧文件桥轮询
 （约 100ms）仍在，端到端收益以真机分段对比为准。
+
+### 二进制帧（截图/注入，通道 `/bin`）
+
+截图与注入命令（`shot/shotjpg/shotfull/tap/swipe/type/key`，另
+`ping`）优先走通道 `POST /bin` 长度前缀二进制帧，与常驻长连接
+同一条 keep-alive 连接：截图字节随响应直传、常驻进程直接落本地
+文件，免 `shot` 后再 `/file` 二次往返、免 base64 膨胀。帧头
+14 字节大端：`magic"TB" ver=1 type flags reserved seq(4) len(4)`；
+type 1=CMD（payload JSON `{"argv":[...]}`）、2=META（JSON
+`{status,body,contentType,bytes,unchanged}`）、3=DATA（截图分片，
+单帧 ≤64KiB）、4=END（JSON `{bytes}` 对账）。上限：CMD ≤64KiB、
+单帧 ≤1MiB、DATA 总长 ≤64MiB，畸形帧执行前拒绝。
+
+安全口径不变：鉴权与 `/cmd` 相同（Bearer 令牌分级、暂停 403），
+执行复用同一管线（敏感禁区、执行后复核），截图产物再经 `/file`
+同套复核（归属登记、前台敏感）才发 DATA 帧；任一拒绝只回 META、
+不带数据，本地不产生新产物。画面未变（`unchanged`）不重发字节，
+本地没图时再经 `/file` 补拉。`TARTOP_BINARY=0` 关二进制回
+`/cmd` + `/file`；旧通道无 `/bin`（404，命令未执行）时常驻内部
+自动回退 `/cmd` + `/file`，不回退 adb 绕过守卫。设备侧文件桥
+仍在：守护进程 req 轮询活跃期 5ms/空闲 20ms，通道 resp 轮询
+前段 2–5ms 自适应退避，量化延迟较旧固定轮询（20ms+50ms）收窄；
+截图编码（缩放+JPEG，默认宽 720/质量 60）与注入本身不变，
+端到端收益以真机分段对比为准。
 
 ## 通道 MCP 接口（无电脑通道）
 

@@ -30,6 +30,9 @@
 # （防 tap/type 重复执行），通道明确拒绝（敏感/暂停/令牌）不回退。
 # 配置：TARTOP_CHANNEL_URL + TARTOP_TOKEN_FILE（令牌文件须 0600），或状态目录
 # 下 channel-url / channel-token 文件。TARTOP_RESIDENT=0 禁用；
+# 截图与注入（tap/swipe/type/key）优先走通道 /bin 二进制帧（截图字节
+# 随响应直传落本地，免 /file 二次往返），TARTOP_BINARY=0 关二进制回
+# /cmd + /file；旧通道无 /bin 时常驻内部自动回退，命令面不变。
 # TARTOP_RESIDENT_HEARTBEAT 心跳秒（默认 60）；TARTOP_RESIDENT_IDLE
 # 空闲自动退出秒（默认 600）。stop/record/recipe 与 tree/shot 主屏（id=0）
 # 不经通道，仍走 adb。
@@ -91,16 +94,22 @@ resident_routable() { # $1=命令名 $2=displayId(可空)
   esac
 }
 
-mika() { # 优先常驻长连接转发通道 /cmd；未发送失败回退 adbd shell 一次性客户端
+binary_enabled() { [ "${TARTOP_BINARY:-1}" != "0" ]; }
+
+mika() { # 优先常驻长连接转发通道 /cmd（注入类走 /bin 二进制帧）；未发送失败回退 adbd shell 一次性客户端
   local cmdname="${1%% *}" rest="${1#* }" disp=""
   [ "$rest" != "$1" ] && disp="${rest%% *}"
   if resident_configured && resident_routable "$cmdname" "$disp"; then
-    local out rc
+    local out rc binflag=""
+    # 注入类走二进制帧（截图在 shot 分支专用 --out 落点，不在此走）
+    if binary_enabled; then
+      case "$cmdname" in tap|swipe|type|key) binflag="--binary" ;; esac
+    fi
     set -f  # 关 glob：参数按空格拆分时不展开 * ? 等字符
     # shellcheck disable=SC2086  # 参数均为单 token（数字/Base64/包名），按空格拆分与旧拼串等价
     out="$(TARTOP_STATE_DIR="$STATE_DIR" python3 "$RESIDENT_PY" call \
       --session "$SESSION" --priority "$SESS_PRIO" --class "$SESS_CLASS" \
-      --pid "${TARTOP_SESSION_PID:-$PPID}" -- $1)"; rc=$?
+      --pid "${TARTOP_SESSION_PID:-$PPID}" $binflag -- $1)"; rc=$?
     set +f
     if [ "$rc" != "10" ]; then
       printf resident > "$MIKA_VIA_FILE"
@@ -376,11 +385,40 @@ case "${1:-}" in
     done
     ID="${REST[0]:?需要 displayId（0=主屏）}"; W="${REST[1]:-720}"; Q="${REST[2]:-60}"
     EXTRA=""; [ -n "$STEP" ] && EXTRA=" --step $(printf %s "$STEP" | base64 -w0 2>/dev/null || printf %s "$STEP" | base64)"
-    OUT="$(mika "shotjpg $ID $W $Q$EXTRA")"
-    echo "$OUT" | grep -q '"ok":true' || { echo "${OUT:-shotjpg 无输出（守护进程没在跑？先 phone.sh up）}"; exit 1; }
     LOCAL="/tmp/phone-shot-$ID.jpg"
+    OUT=""; BIN_DONE=""
+    # 二进制帧截图：字节随响应直传、常驻直写 LOCAL，免 /file 二次往返。
+    # rc=10（未发送）才回退下面旧路；明确拒绝/已发送无响应不回退 adb。
+    if binary_enabled && resident_configured && [ "$ID" != "0" ]; then
+      set -f
+      # shellcheck disable=SC2086
+      OUT="$(TARTOP_STATE_DIR="$STATE_DIR" python3 "$RESIDENT_PY" call \
+        --session "$SESSION" --priority "$SESS_PRIO" --class "$SESS_CLASS" \
+        --pid "${TARTOP_SESSION_PID:-$PPID}" --binary --out "$LOCAL" \
+        -- shotjpg $ID $W $Q$EXTRA)"; rc=$?
+      set +f
+      if [ "$rc" != "10" ]; then
+        printf resident > "$MIKA_VIA_FILE"
+        BIN_DONE=1
+        SESS_TOUCH_DEFERRED=""
+      else
+        OUT=""
+        if [ -n "${SESS_TOUCH_DEFERRED:-}" ]; then
+          SESS_TOUCH_DEFERRED=""
+          sess_touch_or_acquire || { echo '{"ok":false,"step":"session-busy"}'; exit 3; }
+        fi
+      fi
+    fi
+    [ -n "$BIN_DONE" ] || OUT="$(mika "shotjpg $ID $W $Q$EXTRA")"
+    echo "$OUT" | grep -q '"ok":true' || { echo "${OUT:-shotjpg 无输出（守护进程没在跑？先 phone.sh up）}"; exit 1; }
     if echo "$OUT" | grep -q '"unchanged":true' && [ -s "$LOCAL" ]; then
       echo "$OUT"; echo "local: $LOCAL（画面未变，未重新拉图）"; exit 0
+    fi
+    # 二进制已直写且字节数对得上就不再拉；unchanged 但本地没图时经 /file 补拉
+    WANT0="$(echo "$OUT" | grep -o '"bytes":[0-9]*' | grep -o '[0-9]*')"
+    if [ -n "$BIN_DONE" ] && [ -s "$LOCAL" ] && [ -n "$WANT0" ] \
+       && [ "$(stat -c%s "$LOCAL" 2>/dev/null || stat -f%z "$LOCAL" 2>/dev/null || echo 0)" = "$WANT0" ]; then
+      echo "$OUT"; echo "local: $LOCAL"; exit 0
     fi
     fetch "/data/local/tmp/mikaop/shot-$ID.jpg" "$LOCAL" raw \
       || { echo "截图拉取失败（见上）"; exit 1; }

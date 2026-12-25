@@ -26,7 +26,8 @@ class MockChannel:
         self.token = token
         self.connections = 0
         self.requests = []          # (path, argv or name)
-        self.mode = "ok"            # ok|forbid|drop(收下不回,模拟已发送无响应)
+        self.mode = "ok"            # ok|forbid|drop|nobin(旧通道无/bin)
+        self.bin_shot = b"\xff\xd8" + b"J" * 150_000 + b"\xff\xd9"
         self.lock = threading.Lock()
         outer = self
 
@@ -35,6 +36,10 @@ class MockChannel:
 
             def setup(self):
                 super().setup()
+                # Go 通道服务端默认 TCP_NODELAY;mock 不设会被 Nagle+延迟
+                # ACK 拖 ~40ms,耗时对比失真
+                self.connection.setsockopt(
+                    socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 with outer.lock:
                     outer.connections += 1
 
@@ -47,6 +52,8 @@ class MockChannel:
             def do_POST(self):
                 n = int(self.headers.get("Content-Length") or 0)
                 body = self.rfile.read(n) if n else b""
+                if self.path == "/bin":
+                    return self._do_bin(body)
                 argv = json.loads(body or b"{}").get("argv", [])
                 with outer.lock:
                     outer.requests.append(("/cmd", argv))
@@ -71,6 +78,57 @@ class MockChannel:
                 self.end_headers()
                 self.wfile.write(data)
 
+            def _do_bin(self, body):
+                with outer.lock:
+                    mode = outer.mode
+                if mode == "nobin":
+                    data = b"404 page not found\n"
+                    self.send_response(404)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                ftype, seq, n = resident.bin_decode_header(
+                    body[:resident.BIN_HEADER_LEN])
+                argv = json.loads(body[resident.BIN_HEADER_LEN:
+                                       resident.BIN_HEADER_LEN + n])["argv"]
+                with outer.lock:
+                    outer.requests.append(("/bin", argv))
+                if not self._auth_ok() or mode == "forbid":
+                    meta = {"status": 403,
+                            "body": '{"ok":false,"error":"sensitive_app"}'}
+                    payload = resident.bin_encode(
+                        2, seq, json.dumps(meta).encode())
+                    payload += resident.bin_encode(
+                        4, seq, json.dumps({"bytes": 0}).encode())
+                elif argv[0] in ("shot", "shotjpg", "shotfull"):
+                    shot = outer.bin_shot
+                    meta = {"status": 200, "bytes": len(shot),
+                            "contentType": "image/jpeg",
+                            "body": json.dumps(
+                                {"ok": True, "bytes": len(shot)},
+                                separators=(",", ":"))}
+                    payload = resident.bin_encode(
+                        2, seq, json.dumps(meta).encode())
+                    for i in range(0, len(shot), 65536):
+                        payload += resident.bin_encode(
+                            3, seq, shot[i:i + 65536])
+                    payload += resident.bin_encode(
+                        4, seq, json.dumps({"bytes": len(shot)}).encode())
+                else:
+                    meta = {"status": 200,
+                            "body": json.dumps({"ok": True, "echo": argv},
+                                           separators=(",", ":"))}
+                    payload = resident.bin_encode(
+                        2, seq, json.dumps(meta).encode())
+                    payload += resident.bin_encode(
+                        4, seq, json.dumps({"bytes": 0}).encode())
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
             def do_GET(self):
                 with outer.lock:
                     outer.requests.append((self.path, None))
@@ -78,6 +136,9 @@ class MockChannel:
                 if not self._auth_ok() or mode == "forbid":
                     data = b'{"ok":false,"error":"sensitive_app"}\n'
                     self.send_response(403)
+                elif "shot-" in self.path:
+                    data = outer.bin_shot
+                    self.send_response(200)
                 else:
                     data = b'{"windows":[]}'
                     self.send_response(200)
@@ -233,6 +294,63 @@ class ResidentTest(unittest.TestCase):
                 break
             time.sleep(0.2)
         self.assertNotEqual(rc, 0, "空闲超时后常驻应自动退出")
+
+    def bin_call(self, *argv, out=None):
+        args = ["call", "--session", "task-a", "--priority", "5",
+                "--class", "parallel", "--pid", str(os.getpid()), "--binary"]
+        if out:
+            args += ["--out", out]
+        return self.cli(*args, "--", *argv)
+
+    def test_binary_shot_direct_write(self):
+        local = os.path.join(self.sd, "shot-7.jpg")
+        rc, out, err = self.bin_call("shotjpg", "7", "720", "60", out=local)
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn('"ok":true', out)
+        with open(local, "rb") as f:
+            self.assertEqual(f.read(), self.mock.bin_shot)
+        # 只走 /bin 一次,不再 /file 二次拉取
+        paths = [p for p, _ in self.mock.requests]
+        self.assertEqual(paths, ["/bin"])
+
+    def test_binary_inject_same_connection(self):
+        rc, out, _ = self.bin_call("tap", "7", "100", "200")
+        self.assertEqual(rc, 0, out)
+        rc, out, _ = self.bin_call("key", "7", "back")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.mock.connections, 1)
+        self.assertEqual([p for p, _ in self.mock.requests],
+                         ["/bin", "/bin"])
+
+    def test_binary_refusal_no_artifact(self):
+        self.mock.mode = "forbid"
+        local = os.path.join(self.sd, "shot-7.jpg")
+        rc, out, _ = self.bin_call("shotjpg", "7", out=local)
+        self.assertEqual(rc, 0, out)  # 明确拒绝透传,不回退
+        self.assertIn("sensitive_app", out)
+        self.assertFalse(os.path.exists(local))
+
+    def test_binary_old_channel_fallback(self):
+        # 旧通道无 /bin(404):内部回退 /cmd + /file,产物照常落本地
+        self.mock.mode = "nobin"
+        local = os.path.join(self.sd, "shot-7.jpg")
+        rc, out, err = self.bin_call("shotjpg", "7", "720", "60", out=local)
+        self.assertEqual(rc, 0, out + err)
+        with open(local, "rb") as f:
+            self.assertEqual(f.read(), self.mock.bin_shot)
+        paths = [p for p, _ in self.mock.requests]
+        self.assertIn("/cmd", paths)
+        self.assertTrue(any(p.startswith("/file") for p in paths))
+
+    def test_binary_frame_codec(self):
+        frame = resident.bin_encode(3, 9, b"abc")
+        ftype, seq, n = resident.bin_decode_header(
+            frame[:resident.BIN_HEADER_LEN])
+        self.assertEqual((ftype, seq, n), (3, 9, 3))
+        for bad in (b"XX" + frame[2:resident.BIN_HEADER_LEN],
+                    frame[:2] + b"\x09" + frame[3:resident.BIN_HEADER_LEN]):
+            with self.assertRaises(ValueError):
+                resident.bin_decode_header(bad)
 
     def test_status_stop(self):
         rc, out, _ = self.cli("start")

@@ -19,9 +19,15 @@ HTTP 层执行,本进程只转发,不绕过、不缓存命令产物(tree/shot �
 - 通道给了明确响应(含 401/403/404 等拒绝):原样打印响应体,退出码 0,
   不回退(回退 adb 会绕过通道的敏感/暂停拒绝)。
 
+二进制帧(提速②):截图与注入命令优先走通道 POST /bin 长度前缀帧,
+截图字节随响应直传、由常驻进程直接落本地文件,免 shot 后 /file 二次
+往返与 base64 膨胀;旧通道无 /bin(404,命令未执行)时内部回退
+/cmd + /file,守卫口径不变。TARTOP_BINARY=0 时 phone.sh 不走二进制。
+
 用法:
   resident.py start|stop|status
-  resident.py call [--session S] [--priority N] [--class C] [--pid PID] -- <argv...>
+  resident.py call [--session S] [--priority N] [--class C] [--pid PID]
+                   [--binary [--out 本地路径]] -- <argv...>
   resident.py fetch <tree-N.json|shot-N.jpg> <本地路径>
   resident.py serve            (内部:start 拉起的常驻进程本体)
 
@@ -60,6 +66,35 @@ CMD_ALLOWLIST = {
 }
 SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MAX_LINE = 64 * 1024 * 1024
+
+# 二进制帧协议(与 channel-tsnet/binproto.go 对齐):
+# 头 14 字节大端 magic"TB" ver type flags reserved seq(4) len(4);
+# type 1=CMD 2=META 3=DATA 4=END。只开放截图+注入+ping。
+BIN_ALLOWLIST = {"ping", "shot", "shotjpg", "shotfull",
+                 "tap", "swipe", "type", "key"}
+BIN_HEADER_LEN = 14
+BIN_MAX_FRAME = 1024 * 1024
+BIN_MAX_DATA = 64 * 1024 * 1024
+
+
+def bin_encode(ftype, seq, payload):
+    import struct
+    return (struct.pack(">2sBBBBII", b"TB", 1, ftype, 0, 0, seq,
+                        len(payload)) + payload)
+
+
+def bin_decode_header(hdr):
+    """校验帧头,返回 (type, seq, payload_len);畸形抛 ValueError。"""
+    import struct
+    if len(hdr) != BIN_HEADER_LEN:
+        raise ValueError("帧头不完整")
+    magic, ver, ftype, _flags, _res, seq, n = struct.unpack(
+        ">2sBBBBII", hdr)
+    if magic != b"TB" or ver != 1 or ftype not in (1, 2, 3, 4):
+        raise ValueError("畸形帧头")
+    if n > BIN_MAX_FRAME:
+        raise ValueError("帧超限")
+    return ftype, seq, n
 
 
 def state_dir():
@@ -137,6 +172,7 @@ class Channel:
         self.conn = None
         self.lock = threading.Lock()  # noqa: F821 (上方懒加载)
         self.connect_count = 0
+        self.bin_seq = 0
 
     def _connect(self, timeout):
         cls = (self._http.HTTPSConnection if self.scheme == "https"
@@ -200,6 +236,93 @@ class Channel:
                     self.close()
                 return resp.status, data
             raise TransportError("通道请求失败", sent=True)  # 不可达
+
+    def request_bin(self, argv, timeout=40):
+        """POST /bin 一帧命令,返回 (meta dict, data bytes)。
+        旧通道无 /bin 回 404:抛 BinUnsupported(命令确定未执行,可回退
+        /cmd)。鉴权/暂停等明确拒绝回非帧 JSON:折成 meta(status=HTTP码,
+        body=原文)透传,不回退。发送后失败一律 sent=True 不重试。"""
+        with self.lock:
+            if self.conn is None:
+                self._connect(timeout)  # connect 失败 sent=False
+            self.bin_seq = (self.bin_seq + 1) & 0xFFFFFFFF
+            seq = self.bin_seq
+            payload = bin_encode(1, seq, json.dumps(
+                {"argv": argv}, ensure_ascii=False).encode())
+            headers = {"Authorization": "Bearer " + self.token,
+                       "Connection": "keep-alive",
+                       "Content-Type": "application/octet-stream"}
+            try:
+                self.conn.timeout = timeout
+                if self.conn.sock is not None:
+                    self.conn.sock.settimeout(timeout)
+                self.conn.request("POST", self.base + "/bin", payload, headers)
+                resp = self.conn.getresponse()
+                if resp.status == 404:
+                    resp.read()
+                    if resp.will_close:
+                        self.close()
+                    raise BinUnsupported("通道无 /bin 端点")
+                if resp.status != 200:
+                    data = resp.read()
+                    if resp.will_close:
+                        self.close()
+                    return ({"status": resp.status,
+                             "body": data.decode("utf-8", "replace").strip()},
+                            b"")
+                meta, data = self._read_bin_response(resp, seq)
+                # 读到响应尾(chunked 终止符)才能复用 keep-alive 连接
+                if resp.read():
+                    raise ValueError("END 帧后有多余字节")
+                if resp.will_close:
+                    self.close()
+                return meta, data
+            except BinUnsupported:
+                raise
+            except Exception as e:
+                self.close()
+                raise TransportError(f"二进制通道请求失败: {e}", sent=True)
+
+    @staticmethod
+    def _read_exact(resp, n):
+        buf = b""
+        while len(buf) < n:
+            chunk = resp.read(n - len(buf))
+            if not chunk:
+                raise ConnectionError("响应帧截断")
+            buf += chunk
+        return buf
+
+    def _read_bin_response(self, resp, seq):
+        meta = None
+        chunks = []
+        total = 0
+        while True:
+            ftype, fseq, n = bin_decode_header(
+                self._read_exact(resp, BIN_HEADER_LEN))
+            if fseq != seq:
+                raise ValueError("帧 seq 不符")
+            payload = self._read_exact(resp, n) if n else b""
+            if ftype == 2 and meta is None and not chunks:
+                meta = json.loads(payload.decode())
+            elif ftype == 3 and meta is not None:
+                total += len(payload)
+                if total > BIN_MAX_DATA:
+                    raise ValueError("数据帧总长超限")
+                chunks.append(payload)
+            elif ftype == 4 and meta is not None:
+                end = json.loads(payload.decode() or b"{}")
+                if end.get("bytes") != total:
+                    raise ValueError("END 字节数对账不符")
+                if meta.get("bytes") not in (None, 0, total):
+                    raise ValueError("META 字节数对账不符")
+                return meta, b"".join(chunks)
+            else:
+                raise ValueError(f"帧序不合法 type={ftype}")
+
+
+class BinUnsupported(Exception):
+    """旧通道无 /bin:命令未执行,可安全回退 /cmd + /file。"""
 
 
 def cmd_timeout(argv):
@@ -358,6 +481,8 @@ class Resident:
         if op == "stop":
             self.stop_flag.set()
             return {"ok": True, "stopping": True}
+        if op == "bin":
+            return self._handle_bin(req)
         if op == "cmd":
             argv = req.get("argv") or []
             if not argv or argv[0] not in CMD_ALLOWLIST:
@@ -407,6 +532,101 @@ class Resident:
             return {"ok": True, "exit": EXIT_OK, "status": status,
                     "data_b64": base64.b64encode(data).decode()}
         return {"ok": False, "exit": EXIT_USAGE, "error": f"未知 op: {op}"}
+
+    def _write_out(self, out, data):
+        """截图字节直写本地:同目录临时文件 + 改名,读方不见半截图。"""
+        import tempfile
+        d = os.path.dirname(os.path.abspath(out))
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".tartop-shot-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.rename(tmp, out)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _handle_bin(self, req):
+        argv = req.get("argv") or []
+        if not argv or argv[0] not in BIN_ALLOWLIST:
+            return {"ok": False, "exit": EXIT_FALLBACK,
+                    "error": f"命令不走二进制: {argv[0] if argv else ''}"}
+        session = req.get("session") or ""
+        if session and not self.registry.touch_or_acquire(
+                session, req.get("class") or "parallel",
+                int(req.get("priority") or 0), int(req.get("pid") or 0)):
+            return {"ok": False, "exit": EXIT_BUSY, "step": "session-busy"}
+        full = prepare_argv(argv, session, req.get("priority"))
+        out = req.get("out") or ""
+        self.last_cmd = time.time()
+        try:
+            meta, data = self.channel.request_bin(
+                full, timeout=cmd_timeout(argv))
+        except BinUnsupported:
+            # 旧通道无 /bin 且命令未执行:内部回退 /cmd(+/file),不回退 adb
+            return self._bin_fallback(argv, full, out)
+        except TransportError as e:
+            self.log(f"bin {argv[0]} transport sent={e.sent}: {e}")
+            return {"ok": False,
+                    "exit": EXIT_UNCERTAIN if e.sent else EXIT_FALLBACK,
+                    "error": str(e)}
+        self.last_channel = time.time()
+        self.cmd_count += 1
+        body = meta.get("body", "")
+        if data:
+            if not out:
+                return {"ok": False, "exit": EXIT_UNCERTAIN,
+                        "error": "二进制响应带数据但未给 --out 落点"}
+            try:
+                self._write_out(out, data)
+            except OSError as e:
+                return {"ok": False, "exit": EXIT_UNCERTAIN,
+                        "error": f"截图落本地失败: {e}"}
+        return {"ok": True, "exit": EXIT_OK, "status": meta.get("status"),
+                "body": body, "bytes": len(data),
+                "unchanged": bool(meta.get("unchanged"))}
+
+    def _bin_fallback(self, argv, full, out):
+        """旧通道回退:/cmd 执行,截图产物再 /file 拉(守卫同旧路径)。"""
+        import urllib.parse
+        try:
+            status, data = self.channel.request(
+                "POST", "/cmd", {"argv": full}, timeout=cmd_timeout(argv))
+        except TransportError as e:
+            return {"ok": False,
+                    "exit": EXIT_UNCERTAIN if e.sent else EXIT_FALLBACK,
+                    "error": str(e)}
+        self.last_channel = time.time()
+        self.cmd_count += 1
+        body = data.decode("utf-8", "replace")
+        unchanged = '"unchanged":true' in body.replace(" ", "")
+        nbytes = 0
+        if (argv[0] in ("shot", "shotjpg", "shotfull") and status == 200
+                and '"ok":true' in body.replace(" ", "") and not unchanged):
+            ext = ".png" if argv[0] == "shotfull" else ".jpg"
+            name = f"shot-{argv[1]}{ext}"
+            try:
+                fst, fdata = self.channel.request(
+                    "GET", "/file?name=" + urllib.parse.quote(name),
+                    timeout=30, idempotent=True)
+            except TransportError as e:
+                return {"ok": False, "exit": EXIT_UNCERTAIN,
+                        "error": f"截图已执行但拉取失败: {e}"}
+            if fst != 200:
+                return {"ok": False, "exit": EXIT_UNCERTAIN, "status": fst,
+                        "error": fdata.decode("utf-8", "replace").strip()}
+            if out:
+                try:
+                    self._write_out(out, fdata)
+                except OSError as e:
+                    return {"ok": False, "exit": EXIT_UNCERTAIN,
+                            "error": f"截图落本地失败: {e}"}
+            nbytes = len(fdata)
+        return {"ok": True, "exit": EXIT_OK, "status": status, "body": body,
+                "bytes": nbytes, "unchanged": unchanged, "fallback": "cmd"}
 
     def _heartbeat_loop(self):
         while not self.stop_flag.wait(1.0):
@@ -568,6 +788,7 @@ def ensure_running(sd):
 
 def cmd_call(sd, args):
     session, priority, cls, pid = "", None, "parallel", os.getppid()
+    binary, out = False, ""
     i = 0
     while i < len(args):
         a = args[i]
@@ -582,6 +803,10 @@ def cmd_call(sd, args):
             cls = args[i + 1]; i += 2
         elif a == "--pid":
             pid = int(args[i + 1]); i += 2
+        elif a == "--binary":
+            binary = True; i += 1
+        elif a == "--out":
+            out = args[i + 1]; i += 2
         else:
             break
     argv = args[i:]
@@ -590,8 +815,11 @@ def cmd_call(sd, args):
         return EXIT_USAGE
     if argv[0] not in CMD_ALLOWLIST:
         return EXIT_FALLBACK
-    req = {"op": "cmd", "argv": argv, "session": session,
-           "priority": priority, "class": cls, "pid": pid}
+    if binary and argv[0] not in BIN_ALLOWLIST:
+        return EXIT_FALLBACK
+    req = {"op": "bin" if binary else "cmd", "argv": argv,
+           "session": session, "priority": priority, "class": cls,
+           "pid": pid, "out": out}
     try:
         try:
             resp = talk(sd, req, timeout=cmd_timeout(argv) + 10)

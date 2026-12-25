@@ -159,6 +159,7 @@ func main() {
 	})
 
 	mux.HandleFunc("/cmd", handleCmd)
+	mux.HandleFunc("/bin", handleBin)
 	mux.HandleFunc("/mcp", handleMCP)
 	mux.HandleFunc("/file", handleFile)
 	mux.HandleFunc("/pair", handlePair)
@@ -779,6 +780,20 @@ func activityDetail(argv []string) string {
 
 var reqSeqCounter uint64
 
+// respPollInterval 见 execMikaCmd 自适应轮询注释。
+func respPollInterval(elapsed time.Duration) time.Duration {
+	switch {
+	case elapsed < 100*time.Millisecond:
+		return 2 * time.Millisecond
+	case elapsed < 500*time.Millisecond:
+		return 5 * time.Millisecond
+	case elapsed < 2*time.Second:
+		return 20 * time.Millisecond
+	default:
+		return 50 * time.Millisecond
+	}
+}
+
 func execMikaCmd(argv []string) ([]byte, int) {
 	reqDir := filepath.Join(bridgeBase(), "req")
 	// resp 由守护进程回写主目录：App 能读 /data/local/tmp/mikaop（SELinux 只挡写），
@@ -799,13 +814,17 @@ func execMikaCmd(argv []string) ([]byte, int) {
 		return []byte(fmt.Sprintf(`{"ok":false,"error":"rename req: %v"}`, err)), http.StatusServiceUnavailable
 	}
 	respFile := filepath.Join(respDir, "resp-"+id+".txt")
-	deadline := time.Now().Add(cmdTimeout(argv))
+	start := time.Now()
+	deadline := start.Add(cmdTimeout(argv))
 	for time.Now().Before(deadline) {
 		if data, err := os.ReadFile(respFile); err == nil {
 			_ = os.Remove(respFile)
 			return data, http.StatusOK
 		}
-		time.Sleep(50 * time.Millisecond)
+		// 自适应轮询（提速②）：旧固定 50ms 给每条命令平均添 ~25ms 量化延迟。
+		// 多数命令（注入/截图快速通道）在几十 ms 内回，前段密轮询、后段退避，
+		// 长等待（waitfor/tree）不空转烧 CPU。
+		time.Sleep(respPollInterval(time.Since(start)))
 	}
 	_ = os.Remove(final)
 	return []byte(`{"ok":false,"error":"timeout waiting for daemon (is it running?)"}`), http.StatusGatewayTimeout
