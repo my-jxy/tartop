@@ -24,6 +24,11 @@ HTTP 层执行,本进程只转发,不绕过、不缓存命令产物(tree/shot �
 往返与 base64 膨胀;旧通道无 /bin(404,命令未执行)时内部回退
 /cmd + /file,守卫口径不变。TARTOP_BINARY=0 时 phone.sh 不走二进制。
 
+控件树增量(提速③):拉 tree-<id>.json 时带上次内容哈希,通道只回
+变化节点,本进程内存保留合并基准(按文件+会话隔离,不落盘),合并
+还原全量 JSON 直写本地并校验哈希;无变化回 unchanged,基准对不上/
+旧通道回全量。TARTOP_TREE_DELTA=0 关增量。敏感拒绝时清本地基准。
+
 用法:
   resident.py start|stop|status
   resident.py call [--session S] [--priority N] [--class C] [--pid PID]
@@ -356,6 +361,131 @@ def prepare_argv(argv, session, priority):
     return out
 
 
+# ---------- 控件树增量回传(提速③,与 channel-tsnet/treedelta.go 同协议) ----------
+# 通道侧保留上一棵树快照,只回变化节点;本进程内存保留合并基准
+# (按文件名+会话隔离,不落盘),合并还原全量 JSON 并校验内容哈希。
+# 节点标识=窗口序号+子下标路径;内容哈希排除挥发字段
+# (request_id/captured_at*/capture_ms)。合并/校验失败回退拉全量信封。
+
+TREE_VOLATILE_KEYS = {"request_id", "captured_at_ms",
+                      "captured_at_uptime_ms", "capture_ms"}
+TREE_SNAP_MAX_ENTRIES = 16
+
+
+def tree_canonical(v):
+    """规范编码:键排序/无空格/UTF-8 原样/数字规范化,与 Go 侧逐字节一致。
+    快路径走 json.dumps(C 实现);含浮点时回退逐项编码做数字规范化
+    (控件树字段基本是整数/字符串/布尔,浮点罕见)。"""
+    s = json.dumps(v, sort_keys=True, ensure_ascii=False,
+                   separators=(",", ":"))
+    if not re.search(r"[:,\[]-?\d+\.\d|[:,\[]-?\d+[eE]", s):
+        return s
+    return _tree_canonical_slow(v)
+
+
+def _tree_canonical_slow(v):
+    if v is None:
+        return "null"
+    if v is True:
+        return "true"
+    if v is False:
+        return "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return str(int(v)) if v == int(v) and abs(v) < 1e15 else repr(v)
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, list):
+        return "[" + ",".join(_tree_canonical_slow(e) for e in v) + "]"
+    if isinstance(v, dict):
+        return "{" + ",".join(
+            json.dumps(k, ensure_ascii=False) + ":" + _tree_canonical_slow(v[k])
+            for k in sorted(v)) + "}"
+    raise TypeError(f"不可规范编码: {type(v)}")
+
+
+def tree_flatten(doc):
+    wins = doc.get("windows")
+    if not isinstance(wins, list):
+        raise ValueError("windows missing")
+    flat = {"meta": {}, "volatile": {}, "windows": [], "nodes": {}}
+    for k, v in doc.items():
+        if k == "windows":
+            continue
+        flat["volatile" if k in TREE_VOLATILE_KEYS else "meta"][k] = v
+    for wi, w in enumerate(wins):
+        wm = {k: v for k, v in w.items() if k != "root"}
+        root = w.get("root")
+        if isinstance(root, dict):
+            _flatten_node(flat, str(wi), root)
+            wm["root"] = str(wi)
+        else:
+            wm["root"] = None
+        flat["windows"].append(wm)
+    return flat
+
+
+def _flatten_node(flat, path, node):
+    rec = {k: v for k, v in node.items() if k != "children"}
+    child_paths = []
+    for ci, child in enumerate(node.get("children") or []):
+        if isinstance(child, dict):
+            cp = f"{path}/{ci}"
+            _flatten_node(flat, cp, child)
+            child_paths.append(cp)
+    rec["children"] = child_paths
+    flat["nodes"][path] = rec
+
+
+def tree_unflatten(flat):
+    def build(path):
+        rec = flat["nodes"][path]
+        node = {k: v for k, v in rec.items() if k != "children"}
+        node["children"] = [build(cp) for cp in rec.get("children") or []]
+        return node
+    doc = dict(flat["meta"])
+    doc.update(flat["volatile"])
+    doc["windows"] = []
+    for wm in flat["windows"]:
+        w = {k: v for k, v in wm.items() if k != "root"}
+        w["root"] = build(wm["root"]) if wm.get("root") else None
+        doc["windows"].append(w)
+    return doc
+
+
+def tree_content_hash(flat):
+    import hashlib
+    body = {k: flat[k] for k in ("meta", "windows", "nodes")}
+    return hashlib.sha256(tree_canonical(body).encode()).hexdigest()
+
+
+def tree_apply_envelope(base_flat, env, base_hash=None):
+    """把 full/delta/unchanged 信封应用到基准扁平树,返回新扁平树。
+    校验:delta/unchanged 的 base_hash 必须等于基准哈希,合并后哈希
+    必须等于信封 hash;任一不符抛 ValueError(调用方回退全量)。"""
+    kind = env.get("kind")
+    if kind == "full":
+        flat = {"meta": env["meta"], "volatile": env["volatile"],
+                "windows": env["windows"], "nodes": env["nodes"]}
+    elif kind in ("delta", "unchanged"):
+        if base_flat is None or (base_hash or tree_content_hash(base_flat)) \
+                != env.get("base_hash"):
+            raise ValueError("增量基准对不上")
+        nodes = dict(base_flat["nodes"])
+        if kind == "delta":
+            for p in env.get("del") or []:
+                nodes.pop(p, None)
+            nodes.update(env.get("set") or {})
+        flat = {"meta": env["meta"], "volatile": env["volatile"],
+                "windows": env["windows"], "nodes": nodes}
+    else:
+        raise ValueError(f"未知信封 kind: {kind}")
+    if tree_content_hash(flat) != env.get("hash"):
+        raise ValueError("合并后哈希不符")
+    return flat
+
+
 # ---------- 会话注册表(与 phone.sh sess() 同格式,常驻侧做 touch/acquire) ----------
 
 class SessionRegistry:
@@ -459,6 +589,10 @@ class Resident:
         self.cmd_count = 0
         self.stop_flag = self._threading.Event()
         self.server = None
+        # 控件树增量合并基准:(文件名,会话)->{hash,flat,at};只在内存,
+        # 不落盘;敏感拒绝时清对应条目(见 _handle_file)。
+        self.tree_snaps = {}
+        self.tree_snap_lock = self._threading.Lock()
 
     def log(self, msg):
         try:
@@ -477,6 +611,7 @@ class Resident:
                     "url": self.url, "uptime_s": round(time.time() - self.started, 1),
                     "cmd_count": self.cmd_count,
                     "channel_connects": self.channel.connect_count,
+                    "tree_snapshots": len(self.tree_snaps),
                     "heartbeat_s": self.heartbeat, "idle_exit_s": self.idle_exit}
         if op == "stop":
             self.stop_flag.set()
@@ -508,30 +643,129 @@ class Resident:
             return {"ok": True, "exit": EXIT_OK, "status": status,
                     "body": data.decode("utf-8", "replace")}
         if op == "file":
-            name = req.get("name") or ""
-            if not re.fullmatch(r"(tree|shot)-\d+\.(json|txt|jpg|png)", name) \
-                    and not re.fullmatch(r"tree-\d+\.compact\.txt", name):
-                return {"ok": False, "exit": EXIT_FALLBACK,
-                        "error": f"文件名不经通道拉取: {name}"}
-            self.last_cmd = time.time()
-            import base64
-            import urllib.parse
-            try:
-                status, data = self.channel.request(
-                    "GET", "/file?name=" + urllib.parse.quote(name),
-                    timeout=30, idempotent=True)
-            except TransportError as e:
-                return {"ok": False,
-                        "exit": EXIT_UNCERTAIN if e.sent else EXIT_FALLBACK,
-                        "error": str(e)}
-            self.last_channel = time.time()
-            if status != 200:
-                # 通道明确拒绝(归属/敏感复核):不回退 adb 拉取绕过复核
-                return {"ok": False, "exit": EXIT_UNCERTAIN, "status": status,
-                        "error": data.decode("utf-8", "replace").strip()}
-            return {"ok": True, "exit": EXIT_OK, "status": status,
-                    "data_b64": base64.b64encode(data).decode()}
+            return self._handle_file(req)
         return {"ok": False, "exit": EXIT_USAGE, "error": f"未知 op: {op}"}
+
+    def _handle_file(self, req):
+        name = req.get("name") or ""
+        if not re.fullmatch(r"(tree|shot)-\d+\.(json|txt|jpg|png)", name) \
+                and not re.fullmatch(r"tree-\d+\.compact\.txt", name):
+            return {"ok": False, "exit": EXIT_FALLBACK,
+                    "error": f"文件名不经通道拉取: {name}"}
+        self.last_cmd = time.time()
+        import base64
+        import urllib.parse
+        out = req.get("out") or ""
+        session = req.get("session") or ""
+        if session and not SESSION_RE.fullmatch(session):
+            session = ""
+        is_tree_json = bool(re.fullmatch(r"tree-\d+\.json", name))
+        use_delta = is_tree_json and req.get("delta", True)
+        snap_key = (name, session)
+
+        def fetch(path):
+            status, data = self.channel.request(
+                "GET", path, timeout=30, idempotent=True)
+            self.last_channel = time.time()
+            return status, data
+
+        def finish(data, extra=None):
+            resp = {"ok": True, "exit": EXIT_OK, "status": 200,
+                    "bytes": len(data)}
+            if extra:
+                resp.update(extra)
+            if out:
+                try:
+                    self._write_out(out, data)
+                except OSError as e:
+                    return {"ok": False, "exit": EXIT_UNCERTAIN,
+                            "error": f"产物落本地失败: {e}"}
+            else:
+                resp["data_b64"] = base64.b64encode(data).decode()
+            return resp
+
+        try:
+            if use_delta:
+                with self.tree_snap_lock:
+                    snap = self.tree_snaps.get(snap_key)
+                base = snap["hash"] if snap else ""
+                q = urllib.parse.urlencode(
+                    {"name": name, "delta": "1", "base": base,
+                     "session": session})
+                status, data = fetch("/file?" + q)
+                if status != 200:
+                    with self.tree_snap_lock:
+                        self.tree_snaps.pop(snap_key, None)
+                    return {"ok": False, "exit": EXIT_UNCERTAIN,
+                            "status": status,
+                            "error": data.decode("utf-8", "replace").strip()}
+                wire = len(data)
+                try:
+                    env = json.loads(data.decode())
+                except Exception:
+                    env = None
+                if not (isinstance(env, dict)
+                        and env.get("_tartop_tree_delta") == 1):
+                    # 旧通道不认 delta 参数,原样回全量 JSON:照收并建基准
+                    try:
+                        flat = tree_flatten(json.loads(data.decode()))
+                        self._store_tree_snap(snap_key, flat)
+                    except Exception:
+                        pass
+                    return finish(data, {"kind": "full-raw",
+                                         "wire_bytes": wire})
+                try:
+                    flat = tree_apply_envelope(
+                        snap["flat"] if snap else None, env,
+                        snap["hash"] if snap else None)
+                except Exception:
+                    # 基准对不上/合并校验失败:拉全量信封重试一次
+                    q = urllib.parse.urlencode(
+                        {"name": name, "delta": "1", "base": "",
+                         "session": session})
+                    status, data = fetch("/file?" + q)
+                    if status != 200:
+                        with self.tree_snap_lock:
+                            self.tree_snaps.pop(snap_key, None)
+                        return {"ok": False, "exit": EXIT_UNCERTAIN,
+                                "status": status,
+                                "error": data.decode(
+                                    "utf-8", "replace").strip()}
+                    wire += len(data)
+                    env = json.loads(data.decode())
+                    flat = tree_apply_envelope(None, env)
+                self._store_tree_snap(snap_key, flat)
+                full = json.dumps(tree_unflatten(flat),
+                                  ensure_ascii=False).encode()
+                return finish(full, {"kind": env.get("kind"),
+                                     "wire_bytes": wire,
+                                     "hash": env.get("hash"),
+                                     "version": env.get("version")})
+            status, data = fetch("/file?name=" + urllib.parse.quote(name))
+        except TransportError as e:
+            return {"ok": False,
+                    "exit": EXIT_UNCERTAIN if e.sent else EXIT_FALLBACK,
+                    "error": str(e)}
+        except Exception as e:
+            return {"ok": False, "exit": EXIT_UNCERTAIN,
+                    "error": f"增量合并失败: {e}"}
+        if status != 200:
+            # 通道明确拒绝(归属/敏感复核):不回退 adb 拉取绕过复核
+            if is_tree_json:
+                with self.tree_snap_lock:
+                    self.tree_snaps.pop(snap_key, None)
+            return {"ok": False, "exit": EXIT_UNCERTAIN, "status": status,
+                    "error": data.decode("utf-8", "replace").strip()}
+        return finish(data, {"wire_bytes": len(data)})
+
+    def _store_tree_snap(self, key, flat):
+        with self.tree_snap_lock:
+            self.tree_snaps[key] = {"hash": tree_content_hash(flat),
+                                    "flat": flat, "at": time.time()}
+            while len(self.tree_snaps) > TREE_SNAP_MAX_ENTRIES:
+                oldest = min(self.tree_snaps,
+                             key=lambda k: self.tree_snaps[k]["at"])
+                del self.tree_snaps[oldest]
 
     def _write_out(self, out, data):
         """截图字节直写本地:同目录临时文件 + 改名,读方不见半截图。"""
@@ -847,19 +1081,24 @@ def cmd_call(sd, args):
     return code
 
 
-def cmd_fetch(sd, name, local):
+def cmd_fetch(sd, name, local, session=""):
+    # 产物由常驻进程直写本地(免 base64 过本地 socket);树 JSON 默认走
+    # 增量回传,TARTOP_TREE_DELTA=0 关(回全量)。
+    req = {"op": "file", "name": name,
+           "out": os.path.abspath(local), "session": session,
+           "delta": os.environ.get("TARTOP_TREE_DELTA", "1") != "0"}
     try:
         try:
-            resp = talk(sd, {"op": "file", "name": name}, timeout=40)
+            resp = talk(sd, req, timeout=40)
         except NotSentError:
             if not ensure_running(sd):
                 return EXIT_FALLBACK
-            resp = talk(sd, {"op": "file", "name": name}, timeout=40)
+            resp = talk(sd, req, timeout=40)
     except Exception as e:
         print(f"常驻拉文件连接中断: {e}", file=sys.stderr)
         return EXIT_UNCERTAIN
     code = resp.get("exit", EXIT_UNCERTAIN)
-    if code == EXIT_OK:
+    if code == EXIT_OK and resp.get("data_b64"):
         import base64
         data = base64.b64decode(resp["data_b64"])
         with open(local, "wb") as f:
@@ -927,10 +1166,21 @@ def main(argv=None):
     if cmd == "call":
         return cmd_call(sd, rest)
     if cmd == "fetch":
-        if len(rest) != 2:
-            print("usage: resident.py fetch <name> <本地路径>", file=sys.stderr)
+        session = ""
+        args = []
+        i = 0
+        while i < len(rest):
+            if rest[i] == "--session" and i + 1 < len(rest):
+                session = rest[i + 1]
+                i += 2
+            else:
+                args.append(rest[i])
+                i += 1
+        if len(args) != 2:
+            print("usage: resident.py fetch [--session S] <name> <本地路径>",
+                  file=sys.stderr)
             return EXIT_USAGE
-        return cmd_fetch(sd, rest[0], rest[1])
+        return cmd_fetch(sd, args[0], args[1], session)
     print(f"未知子命令: {cmd}", file=sys.stderr)
     return EXIT_USAGE
 

@@ -249,7 +249,8 @@ parallel），`TARTOP_PRIORITY` 岛优先级，`TARTOP_LOCK_WAIT`
 手机通道 `/cmd` 的 HTTP keep-alive 长连接，`phone.sh` 经本地 Unix
 socket（状态目录 `resident.sock`，0600）把命令交给它，`tree`/`shot`
 产物经通道 `/file` 拉回本地。鉴权、令牌分级、敏感禁区、暂停、
-限额仍全部由通道 HTTP 层执行，常驻层只转发、不缓存产物；会话
+限额仍全部由通道 HTTP 层执行，常驻层只转发（控件树增量合并基准
+只留内存、不落盘，见下节）；会话
 touch/acquire 由常驻侧按同一注册表格式做，`--session/--priority`
 透传守护进程。心跳默认 60s（拉长省电，只保活探活），空闲默认
 600s 自动退出。
@@ -305,6 +306,25 @@ type 1=CMD（payload JSON `{"argv":[...]}`）、2=META（JSON
 前段 2–5ms 自适应退避，量化延迟较旧固定轮询（20ms+50ms）收窄；
 截图编码（缩放+JPEG，默认宽 720/质量 60）与注入本身不变，
 端到端收益以真机分段对比为准。
+
+### 控件树增量回传（通道 `/file`，常驻客户端）
+
+`phone.sh tree` 经通道拉 `tree-<id>.json` 时默认走增量：常驻进程
+带上次内容哈希请求 `GET /file?name=tree-<id>.json&delta=1&base=<hash>
+&session=<会话名>`，通道侧保留上一棵树快照（按令牌+会话+文件名
+隔离，内存上限 32 条/16MiB、单快照 4MiB、10 分钟失效），只回
+变化节点（`set` 增/改、`del` 删）+窗口与顶层元数据+新版本号与
+内容哈希；常驻进程本地合并还原全量 JSON、校验哈希后直写
+`/tmp/phone-tree-<id>.json`，`tree` 命令面与输出（compact 文本）
+不变。节点标识是窗口序号+子下标路径（无障碍树无稳定节点 id）；
+插入/重排会让 diff 变大，增量不比全量小 10% 以上时通道自动回
+全量信封。内容哈希排除挥发字段（`request_id`/`captured_at*`/
+`capture_ms`），界面没变回 `unchanged`（只带新挥发元数据）。
+首次、基准对不上、快照失效、合并校验失败都回/拉全量；旧通道
+不认 `delta` 参数原样回全量 JSON，常驻照收。`TARTOP_TREE_DELTA=0`
+关增量回全量拉取。归属/敏感复核在增量计算前全部做完：敏感前台
+拒绝不回增量、不更新快照，并清掉该树文件两端快照。MCP
+`tartop_tree` 仍回全量 compact（调用方无合并状态），不受影响。
 
 ## 通道 MCP 接口（无电脑通道）
 

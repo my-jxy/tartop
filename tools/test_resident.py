@@ -28,6 +28,8 @@ class MockChannel:
         self.requests = []          # (path, argv or name)
         self.mode = "ok"            # ok|forbid|drop|nobin(旧通道无/bin)
         self.bin_shot = b"\xff\xd8" + b"J" * 150_000 + b"\xff\xd9"
+        self.tree_doc = None        # 非 None 时 /file tree 走增量信封模拟
+        self.tree_snaps = {}        # session -> (hash, flat)
         self.lock = threading.Lock()
         outer = self
 
@@ -136,6 +138,10 @@ class MockChannel:
                 if not self._auth_ok() or mode == "forbid":
                     data = b'{"ok":false,"error":"sensitive_app"}\n'
                     self.send_response(403)
+                elif "tree-" in self.path and "delta=1" in self.path \
+                        and outer.tree_doc is not None and mode != "oldchan":
+                    data = outer.tree_envelope(self.path)
+                    self.send_response(200)
                 elif "shot-" in self.path:
                     data = outer.bin_shot
                     self.send_response(200)
@@ -150,6 +156,34 @@ class MockChannel:
         self.port = self.server.server_address[1]
         self.url = f"http://127.0.0.1:{self.port}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tree_envelope(self, path):
+        """模拟通道侧增量信封（与 treedelta.go 同口径）。"""
+        import urllib.parse
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+        base = (q.get("base") or [""])[0]
+        session = (q.get("session") or [""])[0]
+        flat = resident.tree_flatten(self.tree_doc)
+        h = resident.tree_content_hash(flat)
+        snap = self.tree_snaps.get(session)
+        self.tree_snaps[session] = (h, flat)
+        env = {"_tartop_tree_delta": 1, "version": 1, "hash": h,
+               "meta": flat["meta"], "volatile": flat["volatile"],
+               "windows": flat["windows"]}
+        if not base or snap is None or snap[0] != base:
+            env["kind"] = "full"
+            env["nodes"] = flat["nodes"]
+        elif snap[0] == h:
+            env["kind"] = "unchanged"
+            env["base_hash"] = base
+        else:
+            env["kind"] = "delta"
+            env["base_hash"] = base
+            env["set"] = {p: r for p, r in flat["nodes"].items()
+                          if snap[1]["nodes"].get(p) != r}
+            env["del"] = [p for p in snap[1]["nodes"]
+                          if p not in flat["nodes"]]
+        return json.dumps(env, ensure_ascii=False).encode()
 
     def stop(self):
         self.server.shutdown()
@@ -257,6 +291,58 @@ class ResidentTest(unittest.TestCase):
         # 通道复核拒绝:不回退(退出码不是 FALLBACK)
         self.assertEqual(rc, resident.EXIT_UNCERTAIN)
         self.assertIn("被拒", err)
+
+    def test_tree_delta_fetch_sequence(self):
+        local = os.path.join(self.sd, "tree-7.json")
+        texts = [f"条目-{i}-稳定文案填充" for i in range(30)]
+        self.mock.tree_doc = make_tree(texts)
+        rc, _, err = self.cli("fetch", "--session", "task-a",
+                              "tree-7.json", local)
+        self.assertEqual(rc, 0, err)
+        with open(local) as f:
+            self.assertEqual(json.load(f), self.mock.tree_doc)
+        # 无变化(只挥发字段):unchanged,本地仍全量且挥发字段已更新
+        self.mock.tree_doc = make_tree(texts, request_id="r2", captured=999)
+        rc, _, err = self.cli("fetch", "--session", "task-a",
+                              "tree-7.json", local)
+        self.assertEqual(rc, 0, err)
+        with open(local) as f:
+            got = json.load(f)
+        self.assertEqual(got["request_id"], "r2")
+        self.assertEqual(got["windows"], self.mock.tree_doc["windows"])
+        # 小改动:增量合并与全量一致;请求带 base 哈希
+        texts2 = texts[:-1]
+        texts2[2] = "条目-2-已更新"
+        self.mock.tree_doc = make_tree(texts2, request_id="r3")
+        rc, _, err = self.cli("fetch", "--session", "task-a",
+                              "tree-7.json", local)
+        self.assertEqual(rc, 0, err)
+        with open(local) as f:
+            self.assertEqual(json.load(f), self.mock.tree_doc)
+        paths = [p for p, _ in self.mock.requests if "delta=1" in p]
+        self.assertEqual(len(paths), 3)
+        self.assertIn("base=", paths[1])
+        self.assertNotIn("base=&", paths[1])
+        # 敏感拒绝:清本地基准,下一次请求 base 为空走全量
+        self.mock.mode = "forbid"
+        rc, _, _ = self.cli("fetch", "--session", "task-a",
+                            "tree-7.json", local)
+        self.assertEqual(rc, resident.EXIT_UNCERTAIN)
+        self.mock.mode = "ok"
+        self.mock.tree_snaps.clear()   # 通道侧拒绝时同样清快照
+        rc, _, err = self.cli("fetch", "--session", "task-a",
+                              "tree-7.json", local)
+        self.assertEqual(rc, 0, err)
+        last = [p for p, _ in self.mock.requests if "delta=1" in p][-1]
+        self.assertIn("base=&", last)
+        # 旧通道不认 delta:原样全量照收
+        self.mock.mode = "oldchan"
+        self.mock.tree_doc = None
+        rc, _, err = self.cli("fetch", "--session", "task-a",
+                              "tree-7.json", local)
+        self.assertEqual(rc, 0, err)
+        with open(local, "rb") as f:
+            self.assertEqual(f.read(), b'{"windows":[]}')
 
     def test_session_busy_exclusive(self):
         # 先占 exclusive 会话(属主 pid=本进程,心跳新鲜)
@@ -367,6 +453,107 @@ class ResidentTest(unittest.TestCase):
             time.sleep(0.2)
         self.assertNotEqual(rc, 0)
         self.assertFalse(json.loads(out)["running"])
+
+
+def make_tree(texts, request_id="r1", captured=111):
+    return {"status": "ok", "display_id": 7, "request_id": request_id,
+            "captured_at_ms": captured, "node_count": len(texts) + 1,
+            "windows": [{"id": 1, "type": 1, "title": "t", "active": True,
+                         "focused": True,
+                         "root": {"class": "F", "package": "com.example",
+                                  "bounds": [0, 0, 100, 900], "visible": True,
+                                  "children": [
+                                      {"class": "T", "text": tx,
+                                       "bounds": [0, i * 20, 50, i * 20 + 20],
+                                       "visible": True, "children": []}
+                                      for i, tx in enumerate(texts)]}}]}
+
+
+def envelope_for(base_doc, doc):
+    """按协议构造信封（测试用，与 Go 侧同口径）。"""
+    flat = resident.tree_flatten(doc)
+    h = resident.tree_content_hash(flat)
+    env = {"_tartop_tree_delta": 1, "version": 1, "hash": h,
+           "meta": flat["meta"], "volatile": flat["volatile"],
+           "windows": flat["windows"]}
+    if base_doc is None:
+        env["kind"] = "full"
+        env["nodes"] = flat["nodes"]
+        return env
+    base_flat = resident.tree_flatten(base_doc)
+    bh = resident.tree_content_hash(base_flat)
+    env["base_hash"] = bh
+    if bh == h:
+        env["kind"] = "unchanged"
+    else:
+        env["kind"] = "delta"
+        env["set"] = {p: r for p, r in flat["nodes"].items()
+                      if base_flat["nodes"].get(p) != r}
+        env["del"] = [p for p in base_flat["nodes"]
+                      if p not in flat["nodes"]]
+    return env
+
+
+class TreeDeltaTest(unittest.TestCase):
+    def test_hash_vector_matches_go(self):
+        doc = {"status": "ok", "display_id": 7, "request_id": "r1",
+               "captured_at_ms": 123, "node_count": 2,
+               "windows": [{"id": 1, "type": 1, "title": '标题 "x"',
+                            "active": True, "focused": False,
+                            "root": {"class": "android.widget.FrameLayout",
+                                     "package": "com.example",
+                                     "bounds": [0, 0, 100, 200],
+                                     "visible": True, "children": [
+                                         {"class": "android.widget.TextView",
+                                          "text": "你好\n世界",
+                                          "bounds": [0, 0, 50, 20],
+                                          "visible": True, "password": False,
+                                          "children": []},
+                                         {"class": "android.widget.EditText",
+                                          "text": "", "bounds": [0, 20, 50, 40],
+                                          "visible": True, "password": True,
+                                          "editable": True,
+                                          "children": []}]}}]}
+        self.assertEqual(
+            resident.tree_content_hash(resident.tree_flatten(doc)),
+            "5437b5507fe8c61c911ef18d10d7b42cc28ad1e9ea64735174ccd4448ceec3e2")
+
+    def test_merge_sequence_equivalent(self):
+        # 多帧序列:无变化(只挥发)/文本+bounds 改/增删子树/重排/密码节点
+        frames = [
+            make_tree(["甲", "乙", "丙"]),
+            make_tree(["甲", "乙", "丙"], request_id="r2", captured=222),
+            make_tree(["甲", "乙改", "丙"]),
+            make_tree(["甲", "乙改", "丙", "丁", "戊"]),
+            make_tree(["戊", "甲", "丙"]),          # 重排+删
+            make_tree([]),
+            make_tree(["新页"]),
+        ]
+        # 密码节点帧:文本恒空(设备侧掩码),只 bounds 变
+        pw = make_tree(["甲"])
+        pw["windows"][0]["root"]["children"].append(
+            {"class": "E", "text": "", "password": True, "editable": True,
+             "bounds": [0, 100, 50, 120], "visible": True, "children": []})
+        frames.append(pw)
+        pw2 = json.loads(json.dumps(pw))
+        pw2["windows"][0]["root"]["children"][1]["bounds"] = [0, 200, 50, 220]
+        frames.append(pw2)
+
+        flat = None
+        for i, doc in enumerate(frames):
+            env = envelope_for(frames[i - 1] if i else None, doc)
+            flat = resident.tree_apply_envelope(flat, env)
+            merged = resident.tree_unflatten(flat)
+            self.assertEqual(merged, doc, f"frame {i} kind={env['kind']}")
+
+    def test_base_mismatch_raises(self):
+        doc = make_tree(["甲"])
+        flat = resident.tree_flatten(doc)
+        env = envelope_for(make_tree(["乙"]), make_tree(["丙"]))
+        with self.assertRaises(ValueError):
+            resident.tree_apply_envelope(flat, env)
+        with self.assertRaises(ValueError):
+            resident.tree_apply_envelope(None, env)
 
 
 if __name__ == "__main__":

@@ -863,6 +863,7 @@ func readChannelFile(tok *authToken, name string) ([]byte, string, int, []byte) 
 		_ = os.Remove(filepath.Join(mikaopBase, name))
 		_ = os.Remove(filepath.Join(treeBridgeDir(), name))
 		forgetFileOwner(name)
+		purgeTreeSnapshots(name)
 		return nil, "", http.StatusForbidden, errBody("sensitive_app")
 	}
 	// 树产物读无障碍桥目录那份（App 属主 0660）；BASE 副本已收紧为
@@ -892,12 +893,29 @@ func handleFile(w http.ResponseWriter, r *http.Request) {
 	if tok == nil {
 		return
 	}
-	data, ct, status, errB := readChannelFile(tok, r.URL.Query().Get("name"))
+	name := r.URL.Query().Get("name")
+	data, ct, status, errB := readChannelFile(tok, name)
 	if status != http.StatusOK {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		_, _ = w.Write(errB)
 		return
+	}
+	// 控件树增量回传（提速③）：delta=1 且是树 JSON 时回增量信封；
+	// 归属/敏感复核已在 readChannelFile 全部做完，拒绝路径走不到这里，
+	// 快照也不会在拒绝时更新。旧客户端不带参数，行为原样。
+	if r.URL.Query().Get("delta") == "1" &&
+		strings.HasPrefix(name, "tree-") && strings.HasSuffix(name, ".json") {
+		session := r.URL.Query().Get("session")
+		if session != "" && !sessionNameRe.MatchString(session) {
+			session = ""
+		}
+		if env := treeDeltaResponse(tok.ID, session, name, data,
+			r.URL.Query().Get("base")); env != nil {
+			w.Header().Set("Content-Type", "application/vnd.tartop.tree-delta+json")
+			_, _ = w.Write(env)
+			return
+		}
 	}
 	w.Header().Set("Content-Type", ct)
 	_, _ = w.Write(data)

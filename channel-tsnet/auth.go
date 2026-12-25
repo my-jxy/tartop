@@ -726,6 +726,7 @@ func verifyTreeArtifacts(disp string) (string, bool) {
 		_ = os.Remove(filepath.Join(mikaopBase, "tree-"+disp+".json"))
 		_ = os.Remove(filepath.Join(mikaopBase, "tree-"+disp+".txt"))
 		_ = os.Remove(filepath.Join(mikaopBase, "tree-"+disp+".compact.txt"))
+		purgeTreeSnapshots("tree-" + disp + ".json")
 		return "", false
 	}
 	for _, p := range pkgs {
@@ -736,6 +737,7 @@ func verifyTreeArtifacts(disp string) (string, bool) {
 			_ = os.Remove(filepath.Join(mikaopBase, "tree-"+disp+".json"))
 			_ = os.Remove(filepath.Join(mikaopBase, "tree-"+disp+".txt"))
 			_ = os.Remove(filepath.Join(mikaopBase, "tree-"+disp+".compact.txt"))
+			purgeTreeSnapshots("tree-" + disp + ".json")
 			return p, false
 		}
 	}

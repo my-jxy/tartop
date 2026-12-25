@@ -257,7 +257,7 @@ fetch() { # fetch <手机路径> <本地路径> [raw|gz]
     # 命令经通道执行的产物只经 /file 拉（归属+敏感复核在通道层）；
     # 拉取失败不回退 adb pull，避免绕过复核
     TARTOP_STATE_DIR="$STATE_DIR" python3 "$RESIDENT_PY" fetch \
-      "$(basename "$remote")" "$localf"
+      --session "$SESSION" "$(basename "$remote")" "$localf"
     return $?
   fi
   need_serial
