@@ -1,0 +1,122 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "dev.liquiddroid",
+    "module": "compose",
+    "version": "0.4.0-local.20261227160832",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.6.0"
+    }
+  },
+  "variants": [
+    {
+      "name": "releaseVariantReleaseApiPublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-api"
+      },
+      "dependencies": [
+        {
+          "group": "dev.liquiddroid",
+          "module": "liquid",
+          "version": {
+            "requires": "0.4.0-local.20261227160832"
+          }
+        },
+        {
+          "group": "io.github.neoruaa.glasmio",
+          "module": "glasmio-scaffold",
+          "version": {
+            "strictly": "0.1.7-ld.53cd0dd45f6c.20261227160832",
+            "requires": "0.1.7-ld.53cd0dd45f6c.20261227160832"
+          }
+        },
+        {
+          "group": "io.github.neoruaa.glasmio",
+          "module": "glasmio-preference",
+          "version": {
+            "strictly": "0.1.7-ld.53cd0dd45f6c.20261227160832",
+            "requires": "0.1.7-ld.53cd0dd45f6c.20261227160832"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.4.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "compose-0.4.0-local.20261227160832.aar",
+          "url": "compose-0.4.0-local.20261227160832.aar",
+          "size": 560249,
+          "sha512": "49a056a4e448c3ca5a637482637afd88668adbcc2f74d75b312f3e736a547162462b087cc9ff62332bea008eb13c12705961efdc7786b35496ae6737a7af054f",
+          "sha256": "4e445a62cf15a48dac75ca7650ed5a319507bc1de160b6a02f6e11d9e593ea7b",
+          "sha1": "a86d3d79724b51e61e3ffb3cb6ca961274890530",
+          "md5": "5ef93de97beb6c4b5fb122ba37bec0f2"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseRuntimePublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "dependencies": [
+        {
+          "group": "dev.liquiddroid",
+          "module": "liquid",
+          "version": {
+            "requires": "0.4.0-local.20261227160832"
+          }
+        },
+        {
+          "group": "io.github.neoruaa.glasmio",
+          "module": "glasmio-scaffold",
+          "version": {
+            "strictly": "0.1.7-ld.53cd0dd45f6c.20261227160832",
+            "requires": "0.1.7-ld.53cd0dd45f6c.20261227160832"
+          }
+        },
+        {
+          "group": "io.github.neoruaa.glasmio",
+          "module": "glasmio-preference",
+          "version": {
+            "strictly": "0.1.7-ld.53cd0dd45f6c.20261227160832",
+            "requires": "0.1.7-ld.53cd0dd45f6c.20261227160832"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.4.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "compose-0.4.0-local.20261227160832.aar",
+          "url": "compose-0.4.0-local.20261227160832.aar",
+          "size": 560249,
+          "sha512": "49a056a4e448c3ca5a637482637afd88668adbcc2f74d75b312f3e736a547162462b087cc9ff62332bea008eb13c12705961efdc7786b35496ae6737a7af054f",
+          "sha256": "4e445a62cf15a48dac75ca7650ed5a319507bc1de160b6a02f6e11d9e593ea7b",
+          "sha1": "a86d3d79724b51e61e3ffb3cb6ca961274890530",
+          "md5": "5ef93de97beb6c4b5fb122ba37bec0f2"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,162 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "io.github.neoruaa.glasmio",
+    "module": "glasmio-ui",
+    "version": "0.1.7-ld.53cd0dd45f6c.20261227160832",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.6.0"
+    }
+  },
+  "variants": [
+    {
+      "name": "releaseVariantReleaseApiPublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-api"
+      },
+      "dependencies": [
+        {
+          "group": "androidx.compose",
+          "module": "compose-bom",
+          "version": {
+            "requires": "2026.09.00"
+          },
+          "attributes": {
+            "org.gradle.category": "platform"
+          },
+          "endorseStrictVersions": true
+        },
+        {
+          "group": "androidx.compose.ui",
+          "module": "ui"
+        },
+        {
+          "group": "androidx.compose.foundation",
+          "module": "foundation",
+          "version": {
+            "requires": "1.12.1"
+          }
+        },
+        {
+          "group": "androidx.compose.material3",
+          "module": "material3",
+          "version": {
+            "requires": "1.4.0"
+          }
+        },
+        {
+          "group": "io.github.neoruaa.glasmio",
+          "module": "glasmio-glass",
+          "version": {
+            "requires": "0.1.7-ld.53cd0dd45f6c.20261227160832"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.4.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "glasmio-ui-0.1.7-ld.53cd0dd45f6c.20261227160832.aar",
+          "url": "glasmio-ui-0.1.7-ld.53cd0dd45f6c.20261227160832.aar",
+          "size": 4621548,
+          "sha512": "69faa77d5ed0bc2180e2d0e1c481f85c6a3baefe020c603d406948209c77004faf0a82a4847b4e494475f220195df805ef1b4f3afdffc743336beb6627f7aa37",
+          "sha256": "7e31a129a467d6b7edefe9e16c1cef44bc0fc67f016f76a5e73f86100a39d0f2",
+          "sha1": "71413fc59fe1d2ddede8e43d74759378d4be1432",
+          "md5": "58a93220e8178afe4433ad5533f6fa3c"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseRuntimePublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "dependencies": [
+        {
+          "group": "androidx.activity",
+          "module": "activity-compose",
+          "version": {
+            "requires": "1.13.0"
+          }
+        },
+        {
+          "group": "sh.calvin.reorderable",
+          "module": "reorderable",
+          "version": {
+            "requires": "3.1.0"
+          }
+        },
+        {
+          "group": "androidx.compose",
+          "module": "compose-bom",
+          "version": {
+            "requires": "2026.09.00"
+          },
+          "attributes": {
+            "org.gradle.category": "platform"
+          },
+          "endorseStrictVersions": true
+        },
+        {
+          "group": "androidx.compose.ui",
+          "module": "ui"
+        },
+        {
+          "group": "androidx.compose.foundation",
+          "module": "foundation",
+          "version": {
+            "requires": "1.12.1"
+          }
+        },
+        {
+          "group": "androidx.compose.material3",
+          "module": "material3",
+          "version": {
+            "requires": "1.4.0"
+          }
+        },
+        {
+          "group": "io.github.neoruaa.glasmio",
+          "module": "glasmio-glass",
+          "version": {
+            "requires": "0.1.7-ld.53cd0dd45f6c.20261227160832"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.4.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "glasmio-ui-0.1.7-ld.53cd0dd45f6c.20261227160832.aar",
+          "url": "glasmio-ui-0.1.7-ld.53cd0dd45f6c.20261227160832.aar",
+          "size": 4621548,
+          "sha512": "69faa77d5ed0bc2180e2d0e1c481f85c6a3baefe020c603d406948209c77004faf0a82a4847b4e494475f220195df805ef1b4f3afdffc743336beb6627f7aa37",
+          "sha256": "7e31a129a467d6b7edefe9e16c1cef44bc0fc67f016f76a5e73f86100a39d0f2",
+          "sha1": "71413fc59fe1d2ddede8e43d74759378d4be1432",
+          "md5": "58a93220e8178afe4433ad5533f6fa3c"
+        }
+      ]
+    }
+  ]
+}

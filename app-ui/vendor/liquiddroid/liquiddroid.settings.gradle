@@ -1,0 +1,33 @@
+// settings.gradle.kts: apply(from = "vendor/liquiddroid/liquiddroid.settings.gradle")
+def folder = new File(settingsDir, "vendor/liquiddroid")
+def coordinateFile = new File(folder, "coordinate.txt")
+def coordinate = coordinateFile.isFile() ? coordinateFile.getText("UTF-8").trim() : ""
+def repository = new File(folder, "maven")
+if (!repository.isDirectory() || !(coordinate ==~ /dev\.liquiddroid:compose:[\w.+-]+/)) {
+    throw new GradleException("Extract the complete LiquidDroid package into vendor/liquiddroid.")
+}
+
+dependencyResolutionManagement {
+    repositories {
+        exclusiveContent {
+            forRepository {
+                maven {
+                    name = "LiquidDroidLocal"
+                    url = repository.toURI()
+                }
+            }
+            filter {
+                includeModule("dev.liquiddroid", "compose")
+                includeModule("dev.liquiddroid", "liquid")
+                ["core", "glass", "icons", "ui", "preference", "scaffold"].each { part ->
+                    includeModule("io.github.neoruaa.glasmio", "glasmio-" + part)
+                }
+            }
+        }
+    }
+    versionCatalogs {
+        create("liquiddroid") {
+            library("compose", coordinate)
+        }
+    }
+}

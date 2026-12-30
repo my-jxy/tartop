@@ -1,0 +1,148 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "io.github.neoruaa.glasmio",
+    "module": "glasmio-core",
+    "version": "0.1.7-ld.53cd0dd45f6c.20261227160832",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.6.0"
+    }
+  },
+  "variants": [
+    {
+      "name": "releaseVariantReleaseApiPublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-api"
+      },
+      "dependencies": [
+        {
+          "group": "androidx.compose",
+          "module": "compose-bom",
+          "version": {
+            "requires": "2026.09.00"
+          },
+          "attributes": {
+            "org.gradle.category": "platform"
+          },
+          "endorseStrictVersions": true
+        },
+        {
+          "group": "androidx.compose.ui",
+          "module": "ui"
+        },
+        {
+          "group": "androidx.compose.foundation",
+          "module": "foundation",
+          "version": {
+            "requires": "1.12.1"
+          }
+        },
+        {
+          "group": "androidx.compose.material3",
+          "module": "material3",
+          "version": {
+            "requires": "1.4.0"
+          }
+        },
+        {
+          "group": "io.github.kyant0",
+          "module": "capsule",
+          "version": {
+            "requires": "2.1.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.4.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "glasmio-core-0.1.7-ld.53cd0dd45f6c.20261227160832.aar",
+          "url": "glasmio-core-0.1.7-ld.53cd0dd45f6c.20261227160832.aar",
+          "size": 78013,
+          "sha512": "6f7d1209e7c01c8287aebb0cfda44548e4a23460bbadf86d8befe721823672a8070b26c425069a19fe3518db89638394d69ea4726f2afdf6b0412e73016d15d6",
+          "sha256": "31076b3cf9a96f99d34d3890e5cd3d9fed622ce2f2be8993140e34424bc8e769",
+          "sha1": "ac71f6da392df89c0d73f00e7bc67068a3612c62",
+          "md5": "31b5bc32b993e4dc52c764818f18595d"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseRuntimePublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "dependencies": [
+        {
+          "group": "androidx.compose",
+          "module": "compose-bom",
+          "version": {
+            "requires": "2026.09.00"
+          },
+          "attributes": {
+            "org.gradle.category": "platform"
+          },
+          "endorseStrictVersions": true
+        },
+        {
+          "group": "androidx.compose.ui",
+          "module": "ui"
+        },
+        {
+          "group": "androidx.compose.foundation",
+          "module": "foundation",
+          "version": {
+            "requires": "1.12.1"
+          }
+        },
+        {
+          "group": "androidx.compose.material3",
+          "module": "material3",
+          "version": {
+            "requires": "1.4.0"
+          }
+        },
+        {
+          "group": "io.github.kyant0",
+          "module": "capsule",
+          "version": {
+            "requires": "2.1.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.4.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "glasmio-core-0.1.7-ld.53cd0dd45f6c.20261227160832.aar",
+          "url": "glasmio-core-0.1.7-ld.53cd0dd45f6c.20261227160832.aar",
+          "size": 78013,
+          "sha512": "6f7d1209e7c01c8287aebb0cfda44548e4a23460bbadf86d8befe721823672a8070b26c425069a19fe3518db89638394d69ea4726f2afdf6b0412e73016d15d6",
+          "sha256": "31076b3cf9a96f99d34d3890e5cd3d9fed622ce2f2be8993140e34424bc8e769",
+          "sha1": "ac71f6da392df89c0d73f00e7bc67068a3612c62",
+          "md5": "31b5bc32b993e4dc52c764818f18595d"
+        }
+      ]
+    }
+  ]
+}

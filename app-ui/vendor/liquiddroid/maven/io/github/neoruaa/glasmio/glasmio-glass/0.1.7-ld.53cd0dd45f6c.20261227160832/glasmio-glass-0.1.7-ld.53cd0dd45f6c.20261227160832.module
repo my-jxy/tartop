@@ -1,0 +1,176 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "io.github.neoruaa.glasmio",
+    "module": "glasmio-glass",
+    "version": "0.1.7-ld.53cd0dd45f6c.20261227160832",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.6.0"
+    }
+  },
+  "variants": [
+    {
+      "name": "releaseVariantReleaseApiPublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-api"
+      },
+      "dependencies": [
+        {
+          "group": "androidx.compose",
+          "module": "compose-bom",
+          "version": {
+            "requires": "2026.09.00"
+          },
+          "attributes": {
+            "org.gradle.category": "platform"
+          },
+          "endorseStrictVersions": true
+        },
+        {
+          "group": "androidx.compose.ui",
+          "module": "ui"
+        },
+        {
+          "group": "androidx.compose.foundation",
+          "module": "foundation",
+          "version": {
+            "requires": "1.12.1"
+          }
+        },
+        {
+          "group": "androidx.compose.material3",
+          "module": "material3",
+          "version": {
+            "requires": "1.4.0"
+          }
+        },
+        {
+          "group": "io.github.neoruaa.glasmio",
+          "module": "glasmio-core",
+          "version": {
+            "requires": "0.1.7-ld.53cd0dd45f6c.20261227160832"
+          }
+        },
+        {
+          "group": "io.github.neoruaa.glasmio",
+          "module": "glasmio-icons",
+          "version": {
+            "requires": "0.1.7-ld.53cd0dd45f6c.20261227160832"
+          }
+        },
+        {
+          "group": "io.github.kyant0",
+          "module": "shapes",
+          "version": {
+            "requires": "1.2.1"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.4.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "glasmio-glass-0.1.7-ld.53cd0dd45f6c.20261227160832.aar",
+          "url": "glasmio-glass-0.1.7-ld.53cd0dd45f6c.20261227160832.aar",
+          "size": 2169271,
+          "sha512": "d352c890a3dbeab8c153fb718da52d5c1eee65cf44cbd5025ae8e7f346a6b5f039ccfa746c5a69dc8bbd3c032c6f134db599f0bcb0bb267a2f93a0c365086ce7",
+          "sha256": "0634c2acf9c6ee3d672ddc3c995701ac7902d50baf20fa8ca701344037ce91f9",
+          "sha1": "60ccfc6d7f4e80313b61d99890c71787333bf3e4",
+          "md5": "0d0cd7503174ed5b66bcc25fa079a664"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseRuntimePublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "dependencies": [
+        {
+          "group": "androidx.compose",
+          "module": "compose-bom",
+          "version": {
+            "requires": "2026.09.00"
+          },
+          "attributes": {
+            "org.gradle.category": "platform"
+          },
+          "endorseStrictVersions": true
+        },
+        {
+          "group": "androidx.compose.ui",
+          "module": "ui"
+        },
+        {
+          "group": "androidx.compose.foundation",
+          "module": "foundation",
+          "version": {
+            "requires": "1.12.1"
+          }
+        },
+        {
+          "group": "androidx.compose.material3",
+          "module": "material3",
+          "version": {
+            "requires": "1.4.0"
+          }
+        },
+        {
+          "group": "io.github.neoruaa.glasmio",
+          "module": "glasmio-core",
+          "version": {
+            "requires": "0.1.7-ld.53cd0dd45f6c.20261227160832"
+          }
+        },
+        {
+          "group": "io.github.neoruaa.glasmio",
+          "module": "glasmio-icons",
+          "version": {
+            "requires": "0.1.7-ld.53cd0dd45f6c.20261227160832"
+          }
+        },
+        {
+          "group": "io.github.kyant0",
+          "module": "shapes",
+          "version": {
+            "requires": "1.2.1"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.4.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "glasmio-glass-0.1.7-ld.53cd0dd45f6c.20261227160832.aar",
+          "url": "glasmio-glass-0.1.7-ld.53cd0dd45f6c.20261227160832.aar",
+          "size": 2169271,
+          "sha512": "d352c890a3dbeab8c153fb718da52d5c1eee65cf44cbd5025ae8e7f346a6b5f039ccfa746c5a69dc8bbd3c032c6f134db599f0bcb0bb267a2f93a0c365086ce7",
+          "sha256": "0634c2acf9c6ee3d672ddc3c995701ac7902d50baf20fa8ca701344037ce91f9",
+          "sha1": "60ccfc6d7f4e80313b61d99890c71787333bf3e4",
+          "md5": "0d0cd7503174ed5b66bcc25fa079a664"
+        }
+      ]
+    }
+  ]
+}

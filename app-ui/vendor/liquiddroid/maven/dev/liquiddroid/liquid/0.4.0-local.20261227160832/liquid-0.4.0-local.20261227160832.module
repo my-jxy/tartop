@@ -1,0 +1,120 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "dev.liquiddroid",
+    "module": "liquid",
+    "version": "0.4.0-local.20261227160832",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.6.0"
+    }
+  },
+  "variants": [
+    {
+      "name": "releaseVariantReleaseApiPublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-api"
+      },
+      "dependencies": [
+        {
+          "group": "androidx.compose",
+          "module": "compose-bom",
+          "version": {
+            "requires": "2026.09.00"
+          },
+          "attributes": {
+            "org.gradle.category": "platform"
+          },
+          "endorseStrictVersions": true
+        },
+        {
+          "group": "androidx.compose.ui",
+          "module": "ui"
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.4.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "liquid-0.4.0-local.20261227160832.aar",
+          "url": "liquid-0.4.0-local.20261227160832.aar",
+          "size": 18149356,
+          "sha512": "f4b20221e07bb4a81ec0e2431b128125eddc3c6cefeaf9e755ec988020bd2424f8145d2fc67172b7351052b930e7376e10d1503b8d9bc26a84467c7519ca3939",
+          "sha256": "0c9c8e360f34d3e05b5034a3682b6e82f561a2b3f1481f38bb945c783003ab9f",
+          "sha1": "ee7ff8cadb715fb02e86c5254f80baa78b76140b",
+          "md5": "9ac7c394c1dd175d307fa2c95ff12de5"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseRuntimePublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "dependencies": [
+        {
+          "group": "androidx.activity",
+          "module": "activity-compose",
+          "version": {
+            "requires": "1.13.0"
+          }
+        },
+        {
+          "group": "androidx.lifecycle",
+          "module": "lifecycle-runtime-compose",
+          "version": {
+            "requires": "2.10.0"
+          }
+        },
+        {
+          "group": "androidx.compose",
+          "module": "compose-bom",
+          "version": {
+            "requires": "2026.09.00"
+          },
+          "attributes": {
+            "org.gradle.category": "platform"
+          },
+          "endorseStrictVersions": true
+        },
+        {
+          "group": "androidx.compose.ui",
+          "module": "ui"
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.4.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "liquid-0.4.0-local.20261227160832.aar",
+          "url": "liquid-0.4.0-local.20261227160832.aar",
+          "size": 18149356,
+          "sha512": "f4b20221e07bb4a81ec0e2431b128125eddc3c6cefeaf9e755ec988020bd2424f8145d2fc67172b7351052b930e7376e10d1503b8d9bc26a84467c7519ca3939",
+          "sha256": "0c9c8e360f34d3e05b5034a3682b6e82f561a2b3f1481f38bb945c783003ab9f",
+          "sha1": "ee7ff8cadb715fb02e86c5254f80baa78b76140b",
+          "md5": "9ac7c394c1dd175d307fa2c95ff12de5"
+        }
+      ]
+    }
+  ]
+}

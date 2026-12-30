@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd" xmlns="http://maven.apache.org/POM/4.0.0"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <!-- This module was also published with a richer model, Gradle metadata,  -->
+  <!-- which should be used instead. Do not delete the following line which  -->
+  <!-- is to indicate to Gradle or any Gradle module metadata file consumer  -->
+  <!-- that they should prefer consuming it instead. -->
+  <!-- do_not_remove: published-with-gradle-metadata -->
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>io.github.neoruaa.glasmio</groupId>
+  <artifactId>glasmio-glass</artifactId>
+  <version>0.1.7-ld.53cd0dd45f6c.20261227160832</version>
+  <packaging>aar</packaging>
+  <name>glasmio-glass</name>
+  <description>iOS-inspired Jetpack Compose components and Liquid Glass rendering</description>
+  <url>https://github.com/NEORUAA/Glasmio</url>
+  <licenses>
+    <license>
+      <name>Apache License, Version 2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url>
+    </license>
+  </licenses>
+  <developers>
+    <developer>
+      <id>NEORUAA</id>
+      <name>NEORUAA</name>
+      <url>https://github.com/NEORUAA</url>
+    </developer>
+  </developers>
+  <scm>
+    <connection>scm:git:https://github.com/NEORUAA/Glasmio.git</connection>
+    <developerConnection>scm:git:ssh://git@github.com/NEORUAA/Glasmio.git</developerConnection>
+    <url>https://github.com/NEORUAA/Glasmio</url>
+  </scm>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>androidx.compose</groupId>
+        <artifactId>compose-bom</artifactId>
+        <version>2026.09.00</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>androidx.compose.ui</groupId>
+      <artifactId>ui</artifactId>
+      <scope>compile</scope>
+    </dependency>
+    <dependency>
+      <groupId>androidx.compose.foundation</groupId>
+      <artifactId>foundation</artifactId>
+      <version>1.12.1</version>
+      <scope>compile</scope>
+    </dependency>
+    <dependency>
+      <groupId>androidx.compose.material3</groupId>
+      <artifactId>material3</artifactId>
+      <version>1.4.0</version>
+      <scope>compile</scope>
+    </dependency>
+    <dependency>
+      <groupId>io.github.neoruaa.glasmio</groupId>
+      <artifactId>glasmio-core</artifactId>
+      <version>0.1.7-ld.53cd0dd45f6c.20261227160832</version>
+      <scope>compile</scope>
+    </dependency>
+    <dependency>
+      <groupId>io.github.neoruaa.glasmio</groupId>
+      <artifactId>glasmio-icons</artifactId>
+      <version>0.1.7-ld.53cd0dd45f6c.20261227160832</version>
+      <scope>compile</scope>
+    </dependency>
+    <dependency>
+      <groupId>io.github.kyant0</groupId>
+      <artifactId>shapes</artifactId>
+      <version>1.2.1</version>
+      <scope>compile</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.jetbrains.kotlin</groupId>
+      <artifactId>kotlin-stdlib</artifactId>
+      <version>2.4.21</version>
+      <scope>compile</scope>
+    </dependency>
+  </dependencies>
+</project>
